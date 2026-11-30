@@ -184,3 +184,12 @@ def test_no_pending_still_requires_formal_gold_approval(tmp_path):
     assert "annotation_adjudication_complete" not in report["blockers"]
     assert report["training_ready"] is False
     assert "no_formally_approved_gold_artifact" in report["blockers"]
+
+
+def test_falsified_phase_status_counts_rejected(tmp_path):
+    root, audit, config = fixture(tmp_path)
+    data = json.loads(audit.read_text())
+    data["annotation_status_counts"][0]["phase"] = "phase_1"
+    audit.write_text(json.dumps(data))
+    with pytest.raises(DatasetPreflightError, match="Phase/status"):
+        assess_dataset_preflight(root, audit, config)
