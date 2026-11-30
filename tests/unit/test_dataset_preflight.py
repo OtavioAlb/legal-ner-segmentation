@@ -25,12 +25,12 @@ def fixture(tmp_path):
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }])
     write_jsonl(root / "annotations.jsonl", [
-        {"document_id": "phase_2:fixture", "region_id": "r1",
+        {"document_id": "phase_2:fixture", "phase": "phase_2", "region_id": "r1",
          "task": "NER", "label": "ENT_COMARCA", "start": 0, "end": 3,
          "text": "abc", "status": "consolidated",
          "source_status": "CONCORDANCIA_ORIGINAL",
          "provenance": {"original_region_id": "r1"}},
-        {"document_id": "phase_2:fixture", "region_id": "r2",
+        {"document_id": "phase_2:fixture", "phase": "phase_2", "region_id": "r2",
          "task": "SEG", "label": "SEG_RELATORIO", "start": 4, "end": 7,
          "text": "def", "status": "pending_review",
          "source_status": "PENDENTE_GEOMETRIA",
