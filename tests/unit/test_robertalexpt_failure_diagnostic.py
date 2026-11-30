@@ -105,3 +105,80 @@ def test_adapter_error_classification_safe():
     assert _error_category(TokenizerAdapterError(
         "Offsets have invalid bounds or nonmonotonic starts"
     )) == "invalid_or_nonmonotonic_offsets"
+
+
+def test_raw_offset_topology_classifies_distinct_failure_modes_without_values():
+    from legal_nlp.modeling.robertalexpt_failure_diagnostic import (
+        _inspect_raw_offset_topology,
+    )
+
+    class TopologyTokenizer:
+        is_fast = True
+
+        def __call__(self, text, **kwargs):
+            # First token is valid; subsequent offsets encode synthetic faults.
+            return {
+                "input_ids": [1, 2, 3, 4, 5],
+                "offset_mapping": [
+                    (0, 1), (1, 1), (2, 1), (0, 4), (3, len(text) + 1)
+                ],
+            }
+
+    issues = _inspect_raw_offset_topology(TopologyTokenizer(), "ABCD")
+    assert issues == {
+        "zero_length": 1,
+        "inverted_interval": 1,
+        "nonmonotonic_start": 1,
+        "end_beyond_document": 1,
+    }
+    assert all(type(n) is int for n in issues.values())
+
+
+def test_four_failed_documents_are_diagnosed_without_text_or_offsets(tmp_path):
+    root = make_snapshot(tmp_path)
+    source = root / "documents.jsonl"
+    samples = [
+        ("phase_1:x", "phase_1", "A"),
+        ("phase_1:y", "phase_1", "BB"),
+        ("phase_2:z", "phase_2", "CCC"),
+        ("phase_2:w", "phase_2", "DDDD"),
+    ]
+    docs = [{
+        "document_id": ident, "phase": phase, "text": text,
+        "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    } for ident, phase, text in samples]
+    write_jsonl(source, docs)
+    manifest_path = root / "dataset_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["document_count"] = len(docs)
+    manifest_path.write_text(json.dumps(manifest))
+
+    class NonmonotonicTokenizer:
+        is_fast = True
+
+        def __call__(self, text, **kwargs):
+            return {
+                "input_ids": [1, 2],
+                "offset_mapping": [(1, 2), (0, 1)],
+            }
+
+    report = diagnose_document_tokenization(
+        root, tokenizer_loader=lambda checkpoint, **kwargs:
+        NonmonotonicTokenizer(),
+    )
+    assert report["documents_failed"] == 4
+    assert report["failures_by_category"] == {
+        "invalid_or_nonmonotonic_offsets": 4
+    }
+    topology = report["raw_offset_replay"]
+    assert topology["documents_affected_by_anomaly"] == {
+        "nonmonotonic_start": 4
+    }
+    assert topology["token_occurrences_by_anomaly"] == {
+        "nonmonotonic_start": 4
+    }
+    assert topology["document_counts_by_outcome"] == {"replayed": 4}
+    encoded = json.dumps(report)
+    for private in ("phase_1:x", "phase_2:z", "CCC", "DDDD",
+                    "offset_mapping", "input_ids"):
+        assert private not in encoded
