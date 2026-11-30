@@ -87,3 +87,23 @@ preparação para treinamento. Ainda seria necessário desenhar e testar
 uma máscara de loss em janelas reais, validar o comportamento do
 encoder com os IDs originais, e exigir gold adjudicado antes de
 qualquer treino.
+
+## Validação de janelas com a sequência original
+
+O protótipo `window_zero_width_geometry_probe` aplica
+`encode_windows` **à sequência original integral**, incluindo os tokens
+com offsets vazios. O comprimento de cada janela respeita
+`max_length`, descontados os tokens especiais, e o stride preserva o
+contexto. São conferidos IDs globais e propriedade única da posição
+original para impedir supervisão duplicada nas sobreposições.
+
+O campo `valid_geometry_ownership_mask` marca apenas tokens de largura
+positiva cuja janela é proprietária do índice global. O campo
+`explicit_positive_span_probe_mask` restringe essa geometria aos
+tokens **positivamente marcados** no oráculo experimental, sem converter
+regiões não anotadas em negativos.
+
+ATENÇÃO: `PreparedWindow.loss_mask` é um mecanismo de *ownership*,
+não um `loss_mask` pronto para treinamento. As máscaras produzidas por
+este módulo são diagnósticas e não são integradas à API de treino.
+Os testes não carregam modelos nem executam backpropagation.
