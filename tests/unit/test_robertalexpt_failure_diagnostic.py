@@ -138,10 +138,10 @@ def test_four_failed_documents_are_diagnosed_without_text_or_offsets(tmp_path):
     root = make_snapshot(tmp_path)
     source = root / "documents.jsonl"
     samples = [
-        ("phase_1:x", "phase_1", "A"),
-        ("phase_1:y", "phase_1", "BB"),
-        ("phase_2:z", "phase_2", "CCC"),
-        ("phase_2:w", "phase_2", "DDDD"),
+        ("phase_1:x", "phase_1", "AA"),
+        ("phase_1:y", "phase_1", "BBB"),
+        ("phase_2:z", "phase_2", "CCCC"),
+        ("phase_2:w", "phase_2", "DDDDD"),
     ]
     docs = [{
         "document_id": ident, "phase": phase, "text": text,
