@@ -245,7 +245,11 @@ def train_synthetic_smoke(
         torch.cuda.manual_seed_all(seed)
     tokenizer = load_fast_tokenizer(checkpoint, allow_download=allow_download)
     train, evaluation = synthetic_fixtures(experiment)
-    vocab = label_inventory(train + evaluation)
+    vocab = label_inventory(train)
+    if not {span.label for item in evaluation for span in item.spans}.issubset(
+        {span.label for item in train for span in item.spans}
+    ):
+        raise ValueError("Synthetic evaluation contains unseen labels")
     vocab_to_id = {tag: i for i, tag in enumerate(vocab)}
     model = AutoModelForTokenClassification.from_pretrained(
         checkpoint, local_files_only=not allow_download,
