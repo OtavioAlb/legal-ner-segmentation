@@ -18,6 +18,7 @@ from .hf_tokenizer_adapter import (
     PreparedWindow, decode_bilou, encode_windows, load_fast_tokenizer,
     prepare_bilou_document, stitch_window_tags,
 )
+from .bilou_inference import constrained_bilou_decode
 from .span_metrics import exact_span_scores
 from .token_alignment import Span
 
@@ -153,7 +154,9 @@ def prepare_synthetic(
 
 def validate_offline(experiment: str, *, max_length: int = 48, stride: int = 8) -> dict:
     train, evaluation = synthetic_fixtures(experiment)
-    vocab = label_inventory(train + evaluation)
+    vocab = label_inventory(train)
+    if not {span.label for e in evaluation for span in e.spans}.issubset({span.label for e in train for span in e.spans}):
+        raise ValueError("Synthetic evaluation contains an unseen label")
     tokenizer = SyntheticCharacterTokenizer()
     train_rows = prepare_synthetic(
         tokenizer, train, vocab, max_length=max_length, stride=stride,
@@ -275,19 +278,26 @@ def train_synthetic_smoke(
     predicted = []
     with torch.no_grad():
         for sample, doc, windows, _ in evaluation_rows:
-            window_tags = []
+            global_logits: list[list[float] | None] = [None] * len(doc.input_ids)
             for w in windows:
-                logits = model(
+                window_logits = model(
                     input_ids=torch.tensor([w.input_ids], device=device),
                     attention_mask=torch.tensor([w.attention_mask], device=device),
-                ).logits
-                ids = logits.argmax(-1)[0].tolist()
-                window_tags.append([vocab[index] for index in ids])
-            global_tags = stitch_window_tags(
-                windows, window_tags, len(doc.input_ids),
+                ).logits[0].tolist()
+                for index, owns, row in zip(
+                    w.global_token_indices, w.loss_mask, window_logits,
+                ):
+                    if not owns:
+                        continue
+                    if index is None or global_logits[index] is not None:
+                        raise ValueError("Duplicate or invalid inference ownership")
+                    global_logits[index] = row
+            if any(row is None for row in global_logits):
+                raise ValueError("Predicted token missing from document-global output")
+            global_tags = constrained_bilou_decode(
+                [row for row in global_logits if row is not None],
+                vocab, task=sample.task,
             )
-            # Invalid predicted BILOU sequence is an explicit evaluation
-            # failure, never silently repaired or represented as 0 F1.
             predicted.extend(decode_bilou(
                 doc, sample.task, global_tags, source_text=sample.text,
             ))
