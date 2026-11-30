@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..datasets.readiness import analyze_readiness
+from ..io.jsonl import read_jsonl
 
 
 class DatasetPreflightError(ValueError):
@@ -70,17 +71,29 @@ def assess_dataset_preflight(
     })
     if sum(source_status.values()) != readiness["annotation_count"]:
         raise DatasetPreflightError("Diagnostic status totals mismatch")
-    readiness_by_task = readiness["by_task_status"]
-    for task in ("NER", "SEG"):
-        for status, value in readiness_by_task.get(task, {}).items():
-            if sum(n for (p, t, s), n in source_status.items()
-                   if t == task and s == status) != value:
-                # Harmonized views can change the task of Phase-1 decision
-                # votes while preserving source status; this mismatch must
-                # be reported explicitly, not treated as source tampering.
-                if audit.get("source", {}).get("view") != "phase1_vote_harmonized":
-                    raise DatasetPreflightError("Task/status totals mismatch")
-                break
+    view = audit.get("source", {}).get("view")
+    if view not in {"snapshot_original_labels", "phase1_vote_harmonized"}:
+        raise DatasetPreflightError("Unrecognized diagnostic label view")
+    # Harmonization can change NER/SEG task for Phase-1 vote labels, but
+    # cannot change phase/status totals. Verify them against source rows.
+    actual_rows = read_jsonl(snapshot / "annotations.jsonl")
+    source_phase_status = Counter(
+        (row["phase"], row["status"]) for row in actual_rows
+    )
+    audited_phase_status = Counter()
+    for (phase, task, status), n in source_status.items():
+        audited_phase_status[(phase, status)] += n
+    if source_phase_status != audited_phase_status:
+        raise DatasetPreflightError("Phase/status counts differ from source")
+    if view == "snapshot_original_labels":
+        source_task_status = Counter(
+            (row["task"], row["status"]) for row in actual_rows
+        )
+        audited_task_status = Counter()
+        for (phase, task, status), n in source_status.items():
+            audited_task_status[(task, status)] += n
+        if source_task_status != audited_task_status:
+            raise DatasetPreflightError("Task/status counts differ from source")
 
     candidates = sum(
         n for (_, _, status), n in source_status.items()
