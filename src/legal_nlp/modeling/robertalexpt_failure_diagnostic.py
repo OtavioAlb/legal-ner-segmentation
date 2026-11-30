@@ -59,6 +59,50 @@ def _error_category(exc: Exception) -> str:
     return "other_tokenizer_exception"
 
 
+def _inspect_raw_offset_topology(tokenizer: Any, text: str) -> Counter[str]:
+    """Replay a failed encoding and count structural defects, without values.
+
+    This diagnostic does not repair/reorder offsets. Counters only; never
+    serialize token IDs, offset pairs, characters, exceptions or positions.
+    """
+    raw = tokenizer(
+        text, add_special_tokens=False, return_offsets_mapping=True,
+        truncation=False, padding=False, return_attention_mask=False,
+    )
+    ids, offsets = raw["input_ids"], raw["offset_mapping"]
+    issues: Counter[str] = Counter()
+    if (not isinstance(ids, (list, tuple))
+            or not isinstance(offsets, (list, tuple))
+            or len(ids) != len(offsets)):
+        issues["malformed_encoding"] += 1
+        return issues
+
+    previous_start = -1
+    for token_id, pair in zip(ids, offsets):
+        if type(token_id) is not int:
+            issues["invalid_token_id"] += 1
+        if (not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or any(type(value) is not int for value in pair)):
+            issues["malformed_offset_pair"] += 1
+            continue
+        start, end = pair
+        if start == end:
+            issues["zero_length"] += 1
+        elif start > end:
+            issues["inverted_interval"] += 1
+        if start < 0:
+            issues["negative_start"] += 1
+        if end > len(text):
+            issues["end_beyond_document"] += 1
+        if end < 0:
+            issues["negative_end"] += 1
+        if start < previous_start:
+            issues["nonmonotonic_start"] += 1
+        previous_start = start
+    return issues
+
+
 def diagnose_document_tokenization(
     snapshot: str | Path,
     *,
@@ -89,6 +133,9 @@ def diagnose_document_tokenization(
     tokenizer = tokenizer_loader(CHECKPOINT, allow_download=allow_download)
     totals: Counter[tuple[str, str, str]] = Counter()
     failure_causes: Counter[str] = Counter()
+    raw_anomaly_tokens: Counter[str] = Counter()
+    raw_anomaly_documents: Counter[str] = Counter()
+    raw_replay_outcomes: Counter[str] = Counter()
     successes = failures = 0
     for doc in documents:
         text = doc["text"]
@@ -102,13 +149,26 @@ def diagnose_document_tokenization(
             status = _error_category(exc)
             failure_causes[status] += 1
             failures += 1
+            if status == "invalid_or_nonmonotonic_offsets":
+                try:
+                    anomalies = _inspect_raw_offset_topology(tokenizer, text)
+                except Exception as replay_exc:
+                    # Only disclose the error CLASS; never the exception text.
+                    raw_replay_outcomes[_error_category(replay_exc)] += 1
+                else:
+                    raw_replay_outcomes["replayed"] += 1
+                    if not anomalies:
+                        raw_replay_outcomes["no_anomalies_on_replay"] += 1
+                    for category, count in anomalies.items():
+                        raw_anomaly_tokens[category] += count
+                        raw_anomaly_documents[category] += 1
         else:
             status = "ok"
             successes += 1
         totals[(phase, bucket, status)] += 1
 
     return {
-        "schema_version": "robertalexpt_tokenizer_diagnostic.v1",
+        "schema_version": "robertalexpt_tokenizer_diagnostic.v2",
         "kind": "aggregate_nontraining_tokenizer_diagnostic",
         "checkpoint": CHECKPOINT,
         "source_manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
@@ -117,6 +177,16 @@ def diagnose_document_tokenization(
         "documents_success": successes,
         "documents_failed": failures,
         "failures_by_category": dict(sorted(failure_causes.items())),
+        "raw_offset_replay": {
+            "document_counts_by_outcome": dict(sorted(raw_replay_outcomes.items())),
+            "documents_affected_by_anomaly": dict(sorted(raw_anomaly_documents.items())),
+            "token_occurrences_by_anomaly": dict(sorted(raw_anomaly_tokens.items())),
+            "note": (
+                "Token occurrences may have multiple anomaly categories. "
+                "Replays only invalid-or-nonmonotonic failures. "
+                "No token content, index or offset pairs are included."
+            ),
+        },
         "by_phase_size_and_result": [
             {"phase": phase, "character_length_bucket": bucket,
              "result": status, "count": count}
@@ -129,7 +199,7 @@ def diagnose_document_tokenization(
         "interpretation": (
             "Failure categories aggregate document-level tokenizer outcomes. "
             "The report does not identify affected documents, diagnose root causes "
-            "inside tokens, or authorize changing tokenizer alignment."
+            "inside text or authorize changing tokenizer alignment."
         ),
     }
 
@@ -157,6 +227,7 @@ def main() -> None:
         "documents_success": report["documents_success"],
         "documents_failed": report["documents_failed"],
         "failures_by_category": report["failures_by_category"],
+        "raw_offset_replay": report["raw_offset_replay"],
         "training_ready": False,
     }, ensure_ascii=False, indent=2))
 
