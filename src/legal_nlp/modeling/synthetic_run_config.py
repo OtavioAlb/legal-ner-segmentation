@@ -6,7 +6,6 @@ tracking endpoints. The only data source remains compiled synthetic fixtures.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 from dataclasses import dataclass
@@ -81,8 +80,8 @@ def validate_synthetic_config(
             or not math.isfinite(train["learning_rate"])
             or not 0 < train["learning_rate"] <= 1e-3):
         raise SyntheticConfigError("Invalid learning_rate")
-    if type(train["batch_size"]) is not int or not 1 <= train["batch_size"] <= 4:
-        raise SyntheticConfigError("batch_size must be between 1 and 4")
+    if type(train["batch_size"]) is not int or train["batch_size"] != 1:
+        raise SyntheticConfigError("Synthetic smoke supports exactly batch_size=1")
     if type(train["seed"]) is not int or not 0 <= train["seed"] <= 2**32 - 1:
         raise SyntheticConfigError("seed must be a nonnegative 32-bit integer")
     if train["device"] not in ("cpu", "cuda"):
