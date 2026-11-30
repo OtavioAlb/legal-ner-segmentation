@@ -134,8 +134,11 @@ janelamento e hash SHA-256), quantidade de steps e F1 por spans no
 JSON. O YAML parte de `tracking.enabled: false`. Para habilitar
 MLflow, altere a opção para `true`, instale a dependência opcional
 e defina `tracking.directory` sempre dentro de `data/processed/`
-(ignorado pelo Git). A URI é convertida para `file://` local e
-não permite servidor remoto. O MLflow registra somente parâmetros
+(ignorado pelo Git). O rastreamento usa **SQLite local** em
+`tracking.directory/mlflow.db`, com URI `sqlite:///` construída a partir
+do caminho absoluto e compatível com Windows e Linux; nenhum servidor
+remoto é permitido. A inicialização do banco ocorre antes do treinamento:
+erros de backend falham antes de carregar e treinar o Transformer. O MLflow registra somente parâmetros
 controlados, médias de loss e métricas agregadas sintéticas;
 não exporta textos, anotações, artefatos ou pesos.
 
@@ -147,3 +150,25 @@ deve ser autorizado de forma explícita com `--allow-download` em
 supervisionado por dataset real, early stopping, checkpointing, busca de
 hiperparâmetros, GPUs distribuídas ou batching >1. Tais recursos devem
 permanecer isolados até aprovação do gold e do protocolo científico.
+
+### MLflow 3+: abrir a interface com o backend SQLite
+
+O backend filesystem do MLflow pode estar em modo de manutenção e gerar
+`MlflowException: The filesystem tracking backend ... maintenance mode`.
+O runner usa SQLite em vez de habilitar `MLFLOW_ALLOW_FILE_STORE`.
+
+```powershell
+python -m mlflow ui --backend-store-uri "sqlite:///$(Join-Path (Resolve-Path 'data/processed/mlruns_synthetic').Path 'mlflow.db' | ForEach-Object { $_ -replace '\\','/' })"
+```
+
+Em caso de dificuldade com interpolação no PowerShell, a alternativa é:
+
+```powershell
+$db = (Join-Path (Resolve-Path "data/processed/mlruns_synthetic").Path "mlflow.db") -replace '\\', '/'
+python -m mlflow ui --backend-store-uri "sqlite:///$db"
+```
+
+A interface fica normalmente em `http://127.0.0.1:5000`.
+O diretório do YAML pode ter outro nome, mas a base sempre é
+`mlflow.db` dentro dele. Não confunda essa base com os relatórios JSON
+dos smoke tests.
