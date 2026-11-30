@@ -185,3 +185,57 @@ def test_failed_tokenizer_counted_without_source_leakage(tmp_path):
     report = analyze_representability(root, config, tokenizer_loader=fail_load)
     assert all(r["status"] == "tokenizer_load_failed" for r in report["encoders"])
     assert "private source" not in json.dumps(report)
+
+
+def test_oracle_probe_distinguishes_internal_overlap_from_boundary_loss():
+    """Internal overlapping tokenizer intervals may still recover exact bounds."""
+    from legal_nlp.modeling.bilou_representability import (
+        _oracle_internal_overlap_roundtrip,
+    )
+    from legal_nlp.modeling.hf_tokenizer_adapter import TokenizedDocument
+    from legal_nlp.modeling.token_alignment import AlignmentError, Span, project_bilou
+
+    text = "ABCDEFGH"
+    offsets = ((0, 3), (2, 5), (5, 8))
+    original = Span("doc", "SEG", "SEG_RELATORIO", 0, 8)
+    doc = TokenizedDocument(
+        "doc", hashlib.sha256(text.encode()).hexdigest(),
+        (1, 2, 3), offsets,
+    )
+    with pytest.raises(AlignmentError, match="Ambiguous overlapping"):
+        project_bilou(text, "doc", "SEG", [original], offsets)
+    assert _oracle_internal_overlap_roundtrip(doc, text, original)
+
+    different_end = Span("doc", "SEG", "SEG_RELATORIO", 0, 7)
+    assert not _oracle_internal_overlap_roundtrip(doc, text, different_end)
+
+
+def test_internal_overlap_oracle_reports_aggregate_without_changing_strict_count(tmp_path):
+    from legal_nlp.modeling.bilou_representability import analyze_representability
+
+    class InternalOverlapTokenizer(CharTokenizer):
+        def __call__(self, text, **kwargs):
+            if text == "abc SEG":
+                # Start and end coincide with annotated SEG, but internal
+                # subtokens overlap on non-whitespace characters.
+                return {"input_ids": [1, 2, 3, 4, 5],
+                        "offset_mapping": [(0, 1), (1, 2), (2, 3),
+                                           (4, 6), (5, 7)]}
+            return super().__call__(text, **kwargs)
+
+    root, cfg, _ = setup_snapshot(tmp_path)
+    report = analyze_representability(
+        root, cfg, tokenizer_loader=lambda checkpoint, allow_download:
+        InternalOverlapTokenizer(),
+    )
+    encoder = report["encoders"][0]
+    assert encoder["annotation_alignment"]["token_offset_overlap"] == 1
+    assert encoder["annotation_alignment"]["individually_representable"] == 2
+    assert encoder["internal_overlap_oracle_probe"]["by_task"] == [{
+        "task": "SEG", "verdict": "exact_oracle_roundtrip", "count": 1,
+    }]
+    assert encoder["internal_overlap_oracle_probe"]["by_seg_label"] == [{
+        "label": "SEG_RELATORIO", "verdict": "exact_oracle_roundtrip", "count": 1,
+    }]
+    assert report["training_ready"] is False
+    assert "abc SEG" not in json.dumps(report)
