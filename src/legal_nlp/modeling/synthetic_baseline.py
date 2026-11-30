@@ -229,7 +229,7 @@ def train_synthetic_smoke(
     if not 0 < learning_rate <= 1e-3:
         raise ValueError("Learning rate outside synthetic smoke bounds")
     if device not in {"cpu", "cuda"}:
-        raise ValueError("Only explicit cpu or cuda are supported")
+        raise ValueError("Only cpu or cuda device values are supported")
     try:
         import torch
         from transformers import AutoModelForTokenClassification
