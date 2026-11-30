@@ -31,21 +31,42 @@ def _tracking_metrics(result: dict[str, Any]) -> dict[str, float]:
     return metrics
 
 
-def log_synthetic_mlflow(
-    run: SyntheticRunConfig, report: dict[str, Any],
-) -> None:
-    """Record only aggregate synthetic metadata in an isolated local store."""
+def synthetic_sqlite_uri(run: SyntheticRunConfig) -> str:
+    """Platform-correct SQLAlchemy SQLite URL; never use legacy FileStore."""
+    directory = run.tracking_directory.resolve()
+    allowed = Path("data/processed").resolve()
+    if directory == allowed or not directory.is_relative_to(allowed):
+        raise ValueError("Tracking path must be a subdirectory of data/processed")
+    # On Windows: sqlite:///C:/Users/.../mlflow.db
+    # On POSIX:   sqlite:////home/.../mlflow.db
+    return f"sqlite:///{(directory / 'mlflow.db').as_posix()}"
+
+
+def initialize_synthetic_mlflow(run: SyntheticRunConfig) -> Any:
+    """Open SQLite and create the experiment BEFORE expensive model training."""
     if not run.tracking_enabled:
-        return
+        return None
     try:
         import mlflow
     except ImportError as exc:
         raise RuntimeError("MLflow is optional: install with .[experiment-tracking]") from exc
-    if not run.tracking_directory.is_relative_to(Path("data/processed").resolve()):
-        raise ValueError("Tracking path must remain under local data/processed")
+    tracking_uri = synthetic_sqlite_uri(run)
     run.tracking_directory.mkdir(parents=True, exist_ok=True)
-    mlflow.set_tracking_uri(run.tracking_directory.as_uri())
+    mlflow.set_tracking_uri(tracking_uri)
+    # Opening the experiment checks backend compatibility and initializes
+    # the database before any HF forward/backward pass can run.
     mlflow.set_experiment(run.tracking_experiment_name)
+    return mlflow
+
+
+def log_synthetic_mlflow(
+    run: SyntheticRunConfig, report: dict[str, Any],
+    *, mlflow_client: Any = None,
+) -> None:
+    """Record only aggregate synthetic metadata in an isolated SQLite store."""
+    if not run.tracking_enabled:
+        return
+    mlflow = mlflow_client if mlflow_client is not None else initialize_synthetic_mlflow(run)
     with mlflow.start_run(
         run_name=f"{run.experiment}-{run.encoder}-{run.mode}",
         tags={
@@ -81,6 +102,8 @@ def execute_synthetic_run(
 ) -> dict[str, Any]:
     """Check registry, run compiled fixtures, optionally log local aggregates."""
     checkpoint = _registered_checkpoint(config_path, run.experiment, run.encoder)
+    # Fail before loading a model if MLflow/SQLite is missing or incompatible.
+    mlflow_client = initialize_synthetic_mlflow(run)
     if run.mode == "validate":
         if allow_download:
             raise ValueError("Offline validation does not download checkpoints")
@@ -100,7 +123,7 @@ def execute_synthetic_run(
         raise ValueError("Runner refused a report without synthetic provenance")
     report["run_config"] = config_summary(run)
     report["registered_checkpoint"] = checkpoint
-    log_synthetic_mlflow(run, report)
+    log_synthetic_mlflow(run, report, mlflow_client=mlflow_client)
     return report
 
 
