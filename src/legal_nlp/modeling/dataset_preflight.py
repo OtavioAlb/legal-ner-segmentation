@@ -117,10 +117,42 @@ def assess_dataset_preflight(
                 raise DatasetPreflightError("Invalid alignment counts")
             if sum(summary.values()) != candidates:
                 raise DatasetPreflightError("Missing or duplicate annotation diagnostics")
-            detailed = entry.get("by_label_status", [])
-            label_total = sum(item["count"] for item in detailed)
+            if "by_label_status" not in entry:
+                raise DatasetPreflightError(
+                    "Legacy representability report: by_label_status is missing "
+                    f"for encoder {entry['encoder']}. Re-run bilou_representability "
+                    "with the current code and a NEW output filename; "
+                    "do not overwrite the original report."
+                )
+            detailed = entry["by_label_status"]
+            if not isinstance(detailed, list):
+                raise DatasetPreflightError("Invalid by_label_status: expected a list")
+            label_total = 0
+            reason_counts = Counter()
+            for item in detailed:
+                if (not isinstance(item, dict)
+                        or item.get("task") not in {"NER", "SEG"}
+                        or item.get("status") not in {"consolidated", "pending_review"}
+                        or not isinstance(item.get("label"), str)
+                        or not item["label"].startswith(
+                            "ENT_" if item["task"] == "NER" else "SEG_"
+                        )
+                        or not isinstance(item.get("category"), str)
+                        or type(item.get("count")) is not int
+                        or item["count"] <= 0):
+                    raise DatasetPreflightError("Invalid by_label_status entry")
+                label_total += item["count"]
+                reason_counts[item["category"]] += item["count"]
             if label_total != candidates:
-                raise DatasetPreflightError("Per-label support coverage mismatch")
+                raise DatasetPreflightError(
+                    f"Per-label support coverage mismatch for encoder "
+                    f"{entry['encoder']}: expected {candidates}, got {label_total}. "
+                    "Check for a stale or incomplete representability report."
+                )
+            if reason_counts != summary:
+                raise DatasetPreflightError(
+                    f"Per-label category totals mismatch for encoder {entry['encoder']}"
+                )
         elif status == "tokenizer_load_failed":
             all_analyzed = False
             if summary or entry.get("by_label_status"):
