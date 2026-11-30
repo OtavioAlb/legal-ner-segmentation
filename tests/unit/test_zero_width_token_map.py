@@ -6,6 +6,7 @@ import pytest
 from legal_nlp.modeling.zero_width_token_map import (
     build_zero_width_token_map,
     project_zero_width_exact_boundary_probe,
+    window_zero_width_geometry_probe,
 )
 from legal_nlp.modeling.token_alignment import AlignmentError, Span
 
@@ -98,4 +99,76 @@ def test_wrong_text_checksum_rejected_by_roundtrip():
         project_zero_width_exact_boundary_probe(
             token_map, "ABCDF", "SEG",
             [Span("synthetic", "SEG", "SEG_RELATORIO", 0, 5)],
+        )
+
+
+
+class WindowTokenizer(OffsetTokenizer):
+    def __call__(self, text, **kwargs):
+        if kwargs.get("add_special_tokens") is True:
+            ids = [101] + [ord(char) for char in text] + [102]
+            return {"input_ids": ids,
+                    "special_tokens_mask": [1] + [0] * len(text) + [1]}
+        return super().__call__(text, **kwargs)
+
+    def num_special_tokens_to_add(self, pair=False):
+        assert pair is False
+        return 2
+
+
+def test_window_geometry_owns_every_original_index_once_with_zero_width_masks():
+    text = "A" * 22
+    offsets = [(i, i + 1) for i in range(len(text))]
+    offsets[4] = (4, 4)
+    offsets[11] = (11, 11)
+    tokenizer = WindowTokenizer(offsets)
+    token_map = build_zero_width_token_map(tokenizer, "synthetic", text)
+    oracle_tags = ["O"] * len(text)
+    oracle_tags[4] = None
+    oracle_tags[11] = None
+    oracle_tags[2] = "B-SEG_RELATORIO"
+    oracle_tags[3] = "I-SEG_RELATORIO"
+    oracle_tags[5] = "I-SEG_RELATORIO"
+    oracle_tags[6] = "L-SEG_RELATORIO"
+    windows = window_zero_width_geometry_probe(
+        tokenizer, token_map, probe_tags=oracle_tags,
+        max_length=8, stride=2,
+    )
+    assert len(windows) > 1
+    assert all(len(w.window.input_ids) <= 8 for w in windows)
+    assert all(tag is None for w in windows for tag in w.window.bilou_tags)
+    assert all(w.window.input_ids == (101, *tuple(token_map.original.input_ids[
+        i] for i in w.window.global_token_indices if i is not None), 102)
+        for w in windows)
+    assert all(w.window.attention_mask == (1,) * len(w.window.input_ids)
+               for w in windows)
+    assert sum(sum(w.window.loss_mask) for w in windows) == 22
+    assert sum(sum(w.valid_geometry_ownership_mask) for w in windows) == 20
+    assert sum(sum(w.explicit_positive_span_probe_mask) for w in windows) == 4
+    for w in windows:
+        for idx, valid, positive in zip(
+            w.window.global_token_indices,
+            w.valid_geometry_ownership_mask,
+            w.explicit_positive_span_probe_mask,
+        ):
+            if idx in {4, 11}:
+                assert valid == positive == 0
+            if idx is None:
+                assert valid == positive == 0
+
+
+def test_window_probe_requires_zero_width_positions_to_be_explicit_masks():
+    token_map = build_zero_width_token_map(
+        WindowTokenizer([(0, 1), (1, 1), (1, 3)]),
+        "synthetic", "ABC",
+    )
+    with pytest.raises(ValueError, match="mask exactly"):
+        window_zero_width_geometry_probe(
+            WindowTokenizer([(0, 1), (1, 1), (1, 3)]),
+            token_map, probe_tags=["O", "O", "O"],
+        )
+    with pytest.raises(ValueError, match="tag count"):
+        window_zero_width_geometry_probe(
+            WindowTokenizer([(0, 1), (1, 1), (1, 3)]),
+            token_map, probe_tags=["O"],
         )
