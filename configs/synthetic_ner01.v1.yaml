@@ -1,0 +1,17 @@
+schema_version: synthetic_run.v1
+experiment: NER01
+encoder: bertimbau
+mode: train-synthetic
+training:
+  epochs: 1
+  learning_rate: 0.00002
+  batch_size: 1
+  seed: 42
+  device: cpu
+window:
+  max_length: 512
+  stride: 128
+tracking:
+  enabled: false
+  directory: data/processed/mlruns_synthetic
+  experiment_name: legal-nlp-synthetic-ner01
