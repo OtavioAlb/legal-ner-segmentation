@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from ..io.jsonl import read_jsonl
-from .hf_tokenizer_adapter import load_fast_tokenizer, tokenize_document
+from .hf_tokenizer_adapter import (
+    TokenizedDocument, decode_bilou, load_fast_tokenizer, tokenize_document,
+)
 from .token_alignment import AlignmentError, Span, project_bilou
 
 
@@ -135,6 +137,39 @@ def _reason(exc: Exception) -> str:
     return "tokenizer_error"
 
 
+def _oracle_internal_overlap_roundtrip(
+    document: TokenizedDocument, text: str, span: Span,
+) -> bool:
+    """Probe exact *boundary geometry* for a single span, never training labels.
+
+    Only invoked after strict projection rejected a non-whitespace *interior*
+    token-offset overlap. Oracle BILOU tags are ephemeral. A successful
+    round-trip proves neither learnability nor global flat-BILOU validity.
+    """
+    indices = [
+        i for i, (a, b) in enumerate(document.offsets)
+        if a < span.end and span.start < b
+    ]
+    if not indices:
+        return False
+    label = span.label
+    tags = (["U-" + label] if len(indices) == 1 else
+            ["B-" + label] + ["I-" + label] * (len(indices) - 2)
+            + ["L-" + label])
+    subset = TokenizedDocument(
+        document_id=document.document_id,
+        text_sha256=document.text_sha256,
+        input_ids=tuple(document.input_ids[i] for i in indices),
+        offsets=tuple(document.offsets[i] for i in indices),
+    )
+    try:
+        return decode_bilou(
+            subset, span.task, tags, source_text=text,
+        ) == [span]
+    except ValueError:
+        return False
+
+
 def _is_conflicting(records: list[dict]) -> tuple[set[int], Counter]:
     """Detect competing intervals within a document/task, including duplicates.
 
@@ -210,6 +245,8 @@ def analyze_representability(
         by_label = Counter()
         reasons = Counter()
         token_totals = Counter()
+        overlap_oracle = Counter()
+        overlap_oracle_by_seg_label = Counter()
         for doc in docs:
             ident, text = doc["document_id"], doc["text"]
             try:
@@ -236,6 +273,14 @@ def analyze_representability(
                         reason = "individually_representable"
                     except AlignmentError as exc:
                         reason = _reason(exc)
+                    if reason == "token_offset_overlap":
+                        verdict = ("exact_oracle_roundtrip"
+                                   if _oracle_internal_overlap_roundtrip(
+                                       tokenized, text, span,
+                                   ) else "not_exact_oracle_roundtrip")
+                        overlap_oracle[(task, verdict)] += 1
+                        if task == "SEG":
+                            overlap_oracle_by_seg_label[(row["label"], verdict)] += 1
                     reasons[reason] += 1
                     by_group[(*group, reason)] += 1
                     by_label[(task, row["label"], row["status"], reason)] += 1
@@ -261,6 +306,23 @@ def analyze_representability(
                  "category": category, "count": value}
                 for (task, label, status, category), value in sorted(by_label.items())
             ],
+            "internal_overlap_oracle_probe": {
+                "by_task": [
+                    {"task": task, "verdict": verdict, "count": value}
+                    for (task, verdict), value in sorted(overlap_oracle.items())
+                ],
+                "by_seg_label": [
+                    {"label": label, "verdict": verdict, "count": value}
+                    for (label, verdict), value in
+                    sorted(overlap_oracle_by_seg_label.items())
+                ],
+                "interpretation": (
+                    "Exact oracle round-trip tests source boundary recovery "
+                    "under temporary synthetic tags only. It does not override "
+                    "strict alignment, guarantee learnability or mark training "
+                    "spans as eligible."
+                ),
+            },
         })
     return {
         "schema_version": "bilou_representability_diagnostic.v1",
