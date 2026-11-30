@@ -44,3 +44,26 @@ Nenhum ID, texto, offset, token ID ou exceção privada é serializado.
   inalterados.
 - Ainda é necessário validar janelas, máscaras, decoder e impacto do
   tratamento de tokens vazios em testes sintéticos e no corpus adjudicado.
+
+## Resultado da sondagem inicial e detalhamento v2
+
+Na primeira execução real da sonda, os quatro documentos com 19
+offsets vazios permitiram 278/304 reconstruções individuais exatas:
+NER 215/223, SEG 63/81. Restam 26 anotações individualmente não
+representáveis (8 NER, 18 SEG). A saída v1 não distinguia as causas.
+
+A versão **v2** apresenta `span_failure_reasons_by_task_and_status`,
+com categorias fixas do alinhador (por exemplo `start_boundary`,
+`end_boundary`, `leading_whitespace`, `token_crosses_boundary`,
+`no_token_coverage`, `decoder_rejection`). As contagens são agrupadas
+por tarefa e status; nenhum trecho ou identificador é exportado.
+
+```powershell
+python -m legal_nlp.modeling.robertalexpt_zero_width_probe `
+  --snapshot "data/processed/diagnostic_2026_11_16_quarantine" `
+  --output "data/processed/robertalexpt_zero_width_geometry_probe_v2.json"
+```
+
+Esta classificação só decide a natureza das incompatibilidades
+remanescentes. Não autoriza aceitar as 278 regiões para treinamento
+nem tratar os tokens vazios como verdadeiros negativos.
