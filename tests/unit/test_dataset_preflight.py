@@ -193,3 +193,21 @@ def test_falsified_phase_status_counts_rejected(tmp_path):
     audit.write_text(json.dumps(data))
     with pytest.raises(DatasetPreflightError, match="Phase/status"):
         assess_dataset_preflight(root, audit, config)
+
+
+def test_legacy_report_without_by_label_status_has_actionable_error(tmp_path):
+    root, audit, config = fixture(tmp_path)
+    report = json.loads(audit.read_text())
+    del report["encoders"][0]["by_label_status"]
+    audit.write_text(json.dumps(report))
+    with pytest.raises(DatasetPreflightError, match="Legacy representability report"):
+        assess_dataset_preflight(root, audit, config)
+
+
+def test_per_label_category_totals_must_match_summary(tmp_path):
+    root, audit, config = fixture(tmp_path)
+    report = json.loads(audit.read_text())
+    report["encoders"][0]["by_label_status"][0]["category"] = "start_boundary"
+    audit.write_text(json.dumps(report))
+    with pytest.raises(DatasetPreflightError, match="Per-label category totals mismatch"):
+        assess_dataset_preflight(root, audit, config)
