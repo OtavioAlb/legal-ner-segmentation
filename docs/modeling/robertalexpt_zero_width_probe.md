@@ -67,3 +67,23 @@ python -m legal_nlp.modeling.robertalexpt_zero_width_probe `
 Esta classificação só decide a natureza das incompatibilidades
 remanescentes. Não autoriza aceitar as 278 regiões para treinamento
 nem tratar os tokens vazios como verdadeiros negativos.
+
+## Prova de conceito com IDs e índices intactos
+
+O módulo adicional `zero_width_token_map.py` mantém um objeto
+`original` com **todos** os token IDs e offsets retornados pelo fast
+tokenizer, incluindo intervalos vazios. Uma segunda visão, `positive`,
+permite apenas a checagem geométrica, enquanto
+`positive_to_original` registra o mapeamento aos índices globais.
+A sequência original nunca é reordenada.
+
+Os tokens vazios aparecem como `None` em
+`lift_diagnostic_tags`: são **posições sem supervisão**, não rótulos
+negativos `O`. O round-trip exato na visão geométrica é obrigatório e
+falha quando o span não preserva os limites da anotação original.
+
+Essas funções são intencionalmente diagnósticas, não uma API de
+preparação para treinamento. Ainda seria necessário desenhar e testar
+uma máscara de loss em janelas reais, validar o comportamento do
+encoder com os IDs originais, e exigir gold adjudicado antes de
+qualquer treino.
