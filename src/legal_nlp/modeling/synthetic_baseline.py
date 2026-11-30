@@ -217,6 +217,8 @@ def train_synthetic_smoke(
     learning_rate: float = 2e-5,
     seed: int = 42,
     device: str = "cpu",
+    max_length: int = 512,
+    stride: int = 128,
 ) -> dict:
     """Optional real HF forward/backward smoke on synthetic-only examples.
 
@@ -239,6 +241,8 @@ def train_synthetic_smoke(
         raise RuntimeError("CUDA device was requested but is unavailable")
     random.seed(seed)
     torch.manual_seed(seed)
+    if device == "cuda":
+        torch.cuda.manual_seed_all(seed)
     tokenizer = load_fast_tokenizer(checkpoint, allow_download=allow_download)
     train, evaluation = synthetic_fixtures(experiment)
     vocab = label_inventory(train + evaluation)
@@ -253,11 +257,14 @@ def train_synthetic_smoke(
     model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     prepared = prepare_synthetic(
-        tokenizer, train, vocab, max_length=512, stride=128,
+        tokenizer, train, vocab, max_length=max_length, stride=stride,
     )
     train_steps = 0
+    epoch_loss: list[float] = []
     model.train()
     for _ in range(epochs):
+        epoch_total = 0.0
+        epoch_steps = 0
         for _, _, windows, targets in prepared:
             for w, labels in zip(windows, targets):
                 if not any(label != -100 for label in labels):
@@ -268,12 +275,19 @@ def train_synthetic_smoke(
                     attention_mask=torch.tensor([w.attention_mask], device=device),
                     labels=torch.tensor([labels], device=device),
                 )
+                if not torch.isfinite(outputs.loss):
+                    raise RuntimeError("Nonfinite synthetic training loss")
+                epoch_total += float(outputs.loss.detach().cpu().item())
                 outputs.loss.backward()
                 optimizer.step()
                 train_steps += 1
+                epoch_steps += 1
+        if epoch_steps == 0:
+            raise RuntimeError("Synthetic epoch contained no trainable windows")
+        epoch_loss.append(epoch_total / epoch_steps)
     model.eval()
     evaluation_rows = prepare_synthetic(
-        tokenizer, evaluation, vocab, max_length=512, stride=128,
+        tokenizer, evaluation, vocab, max_length=max_length, stride=stride,
     )
     predicted = []
     with torch.no_grad():
@@ -313,6 +327,12 @@ def train_synthetic_smoke(
         "real_corpus_accessed": False,
         "train_steps": train_steps,
         "epochs": epochs,
+        "epoch_train_loss": epoch_loss,
+        "learning_rate": learning_rate,
+        "seed": seed,
+        "max_length": max_length,
+        "stride": stride,
+        "torch_version": torch.__version__,
         "device": device,
         "evaluation": exact_span_scores(
             gold, predicted, task=SUPPORTED[experiment],
