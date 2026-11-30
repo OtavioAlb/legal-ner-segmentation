@@ -92,3 +92,58 @@ Spans duplicados ou malformados são rejeitados.
 O presente módulo nunca aceita dataset real. Isso é intencional: ligar
 diretamente um snapshot diagnóstico ao trainer seria metodologicamente
 incorreto.
+
+## 3. Configuração YAML e rastreamento MLflow opcional
+
+Os arquivos `configs/synthetic_ner01.v1.yaml` e
+`configs/synthetic_seg01.v1.yaml` têm esquema fechado:
+`experiment`, `encoder`, `mode`, `training`, `window` e
+`tracking`. O loader usa `yaml.safe_load` e rejeita campos novos,
+caminhos de corpus, modos de treino real e endpoints remotos.
+Somente `mode: validate` ou `mode: train-synthetic` é permitido.
+O `batch_size` do smoke fica restrito a `1` (o loop atual ainda não
+possui batching nem dynamic padding). São permitidas 1–3 épocas.
+
+Instalação das dependências opcionais:
+
+```powershell
+python -m pip install -e ".[run-config]"
+# Somente se quiser registrar as execuções no MLflow local:
+python -m pip install -e ".[experiment-tracking]"
+```
+
+Executar NER01 e SEG01 com seus respectivos YAMLs:
+
+```powershell
+python -m legal_nlp.modeling.synthetic_experiment_runner `
+  --run-config "configs/synthetic_ner01.v1.yaml" `
+  --output "data/processed/ner01_yaml_synthetic_v1.json"
+
+python -m legal_nlp.modeling.synthetic_experiment_runner `
+  --run-config "configs/synthetic_seg01.v1.yaml" `
+  --output "data/processed/seg01_yaml_synthetic_v1.json"
+```
+
+Para trocar para validação geométrica sem PyTorch, altere
+`mode: train-synthetic` para `mode: validate` no YAML e use
+outro nome de saída. Para executar com outro encoder permitido em
+SEG01, altere `encoder` no arquivo YAML.
+
+O runner registra loss média por época, configuração (seed, LR,
+janelamento e hash SHA-256), quantidade de steps e F1 por spans no
+JSON. O YAML parte de `tracking.enabled: false`. Para habilitar
+MLflow, altere a opção para `true`, instale a dependência opcional
+e defina `tracking.directory` sempre dentro de `data/processed/`
+(ignorado pelo Git). A URI é convertida para `file://` local e
+não permite servidor remoto. O MLflow registra somente parâmetros
+controlados, médias de loss e métricas agregadas sintéticas;
+não exporta textos, anotações, artefatos ou pesos.
+
+O checkpoint público HF precisa estar no cache local, ou o download
+deve ser autorizado de forma explícita com `--allow-download` em
+`mode: train-synthetic`. Nenhuma dessas opções habilita treino real.
+
+**Limites intencionais:** o código ainda não implementa treinamento
+supervisionado por dataset real, early stopping, checkpointing, busca de
+hiperparâmetros, GPUs distribuídas ou batching >1. Tais recursos devem
+permanecer isolados até aprovação do gold e do protocolo científico.
