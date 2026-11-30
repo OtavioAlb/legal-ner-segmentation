@@ -12,6 +12,7 @@ import pytest
 
 from legal_nlp.modeling.synthetic_experiment_runner import (
     _tracking_metrics, execute_synthetic_run, log_synthetic_mlflow,
+    synthetic_sqlite_uri, initialize_synthetic_mlflow,
 )
 from legal_nlp.modeling.synthetic_run_config import (
     SyntheticConfigError, validate_synthetic_config,
@@ -124,7 +125,8 @@ def test_tracking_logs_only_aggregate_metrics_locally(tmp_path, monkeypatch):
         }},
     )
     assert calls[0][0] == "uri"
-    assert calls[0][1].startswith("file:")
+    assert calls[0][1].startswith("sqlite:///")
+    assert calls[0][1].endswith("/mlflow.db")
     assert calls[1] == ("experiment", "legal-nlp-synthetic-test")
     assert ("metric", "epoch_1_train_loss", 2.0) in calls
     assert ("metric", "synthetic_f1", 1 / 3) in calls
@@ -152,3 +154,44 @@ def test_only_synthetic_metrics_are_flattened():
     assert metrics["epoch_1_train_loss"] == 1.23
     assert metrics["synthetic_f1"] == 0.2
     assert "raw_text" not in metrics
+
+
+def test_sqlite_uri_local_and_cross_platform_format():
+    cfg = validate_synthetic_config(config_dict())
+    uri = synthetic_sqlite_uri(cfg)
+    assert uri.startswith("sqlite:///")
+    assert uri.endswith("/mlflow.db")
+    assert "file:" not in uri
+    assert "\\\\" not in uri
+
+
+def test_mlflow_initialization_precedes_training(tmp_path, monkeypatch):
+    raw = config_dict()
+    raw["tracking"]["enabled"] = True
+    raw["tracking"]["directory"] = "data/processed/mlflow_preflight_synthetic"
+    cfg = validate_synthetic_config(raw)
+    calls = []
+    fake = SimpleNamespace(
+        set_tracking_uri=lambda uri: calls.append(("uri", uri)),
+        set_experiment=lambda name: calls.append(("experiment", name)),
+    )
+    monkeypatch.setitem(sys.modules, "mlflow", fake)
+    monkeypatch.setattr(
+        "legal_nlp.modeling.synthetic_experiment_runner.train_synthetic_smoke",
+        lambda *args, **kwargs: pytest.fail("Training executed despite failed MLflow"),
+    )
+    def reject_experiment(name):
+        raise RuntimeError("backend unavailable")
+    fake.set_experiment = reject_experiment
+    # Registry is inspected first, and invalid backend stops before any train.
+    raw["mode"] = "train-synthetic"
+    cfg = validate_synthetic_config(raw)
+    with pytest.raises(RuntimeError, match="backend unavailable"):
+        execute_synthetic_run(cfg, config_path=registry(tmp_path))
+    assert calls and calls[0][0] == "uri"
+
+
+def test_no_tracking_mode_never_attempts_mlflow_import(monkeypatch):
+    cfg = validate_synthetic_config(config_dict())
+    monkeypatch.setitem(sys.modules, "mlflow", None)
+    assert initialize_synthetic_mlflow(cfg) is None
