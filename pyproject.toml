@@ -13,6 +13,9 @@ dependencies = []
 xlsx = ["openpyxl>=3.1"]
 dev = ["pytest>=8", "ruff>=0.8", "openpyxl>=3.1"]
 tokenization = ["transformers>=4.45,<6"]
+run-config = ["PyYAML>=6.0,<7"]
+experiment-tracking = ["mlflow>=3,<4"]
+synthetic-smoke = ["transformers>=4.45,<6", "torch>=2.2", "PyYAML>=6.0,<7"]
 
 [project.scripts]
 legal-nlp-ingest-phase1 = "legal_nlp.cli:main"
