@@ -85,6 +85,12 @@ def test_five_encoders_statuses_and_no_gold_promotion(tmp_path):
     assert report["encoders"][0]["annotation_alignment"] == {
         "individually_representable": 3,
     }
+    label_counts = report["encoders"][0]["by_label_status"]
+    assert len(label_counts) == 3
+    assert {item["label"] for item in label_counts} == {
+        "ENT_COMARCA", "SEG_RELATORIO", "ENT_ASSUNTO"
+    }
+    assert all(item["count"] == 1 for item in label_counts)
     assert all(r["status"] == "analyzed" for r in report["encoders"])
     assert len(rows) == 3
     assert "abc SEG" not in json.dumps(report)
