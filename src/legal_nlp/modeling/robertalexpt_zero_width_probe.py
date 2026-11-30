@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..datasets.readiness import analyze_readiness
-from .bilou_representability import _checked_inputs
+from .bilou_representability import _checked_inputs, _reason
 from .hf_tokenizer_adapter import (
     TokenizedDocument, decode_bilou, load_fast_tokenizer, tokenize_document,
 )
@@ -81,6 +81,7 @@ def probe_zero_width_boundary_impact(
 
     outcomes = Counter()
     span_outcomes = Counter()
+    failure_reasons = Counter()
     affected_docs = 0
     zero_width_total = 0
     for doc in docs:
@@ -109,21 +110,34 @@ def probe_zero_width_boundary_impact(
                 document_id, row["task"], row["label"],
                 row["start"], row["end"],
             )
+            reason = None
             try:
                 tags = project_bilou(
                     text, document_id, row["task"], [span], view.offsets,
                     allow_internal_token_overlaps=True,
                 )
-                reconstructed = decode_bilou(
-                    view, row["task"], tags, source_text=text,
-                )
-                verdict = "individual_exact_roundtrip" if reconstructed == [span] else "individual_mismatch"
-            except (AlignmentError, ValueError):
-                verdict = "individual_not_representable"
+            except AlignmentError as exc:
+                verdict, reason = "individual_not_representable", _reason(exc)
+            except ValueError:
+                verdict, reason = "individual_not_representable", "projection_value_error"
+            else:
+                try:
+                    reconstructed = decode_bilou(
+                        view, row["task"], tags, source_text=text,
+                    )
+                except ValueError:
+                    verdict, reason = "individual_not_representable", "decoder_rejection"
+                else:
+                    if reconstructed == [span]:
+                        verdict = "individual_exact_roundtrip"
+                    else:
+                        verdict, reason = "individual_mismatch", "roundtrip_mismatch"
             span_outcomes[row["task"], row["status"], verdict] += 1
+            if reason is not None:
+                failure_reasons[row["task"], row["status"], reason] += 1
 
     return {
-        "schema_version": "robertalexpt_zero_width_geometry_probe.v1",
+        "schema_version": "robertalexpt_zero_width_geometry_probe.v2",
         "kind": "ephemeral_counterfactual_nontraining_diagnostic",
         "training_ready": False,
         "gold_approval": False,
@@ -138,6 +152,10 @@ def probe_zero_width_boundary_impact(
         "span_roundtrip_by_task_and_status": [
             {"task": task, "status": status, "verdict": verdict, "count": n}
             for (task, status, verdict), n in sorted(span_outcomes.items())
+        ],
+        "span_failure_reasons_by_task_and_status": [
+            {"task": task, "status": status, "reason": reason, "count": n}
+            for (task, status, reason), n in sorted(failure_reasons.items())
         ],
         "caveat": (
             "Each span is probed separately against ephemeral nonempty offsets, "
@@ -173,6 +191,7 @@ def main() -> None:
         "zero_width_token_occurrences_excluded_only_in_probe":
             report["zero_width_token_occurrences_excluded_only_in_probe"],
         "span_roundtrip_by_task_and_status": report["span_roundtrip_by_task_and_status"],
+        "span_failure_reasons_by_task_and_status": report["span_failure_reasons_by_task_and_status"],
         "training_ready": False,
     }, ensure_ascii=False, indent=2))
 
