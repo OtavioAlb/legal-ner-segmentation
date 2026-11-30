@@ -38,14 +38,23 @@ def project_bilou(
     task: str,
     spans: Sequence[Span],
     offsets: Sequence[tuple[int, int]],
+    *,
+    allow_internal_token_overlaps: bool = False,
 ) -> list[str]:
     """Strict flat BILOU tags over all subtokens, without boundary snapping.
 
     For overlapping/nested regions use a separate representable layer or a
     span-oriented model. Across ENT/SEG tasks, call this independently.
+
+    allow_internal_token_overlaps is an experimental, opt-in policy.
+    It does not permit boundary snapping or conflicts between gold regions.
+    Only a subsequent document-global exact round-trip check can accept its
+    output for a geometric diagnostic. Do not treat it as training-ready.
     """
     if task not in {"NER", "SEG"} or not document_id or not isinstance(text, str):
         raise ValueError("Invalid document/task/text")
+    if type(allow_internal_token_overlaps) is not bool:
+        raise ValueError("Internal-overlap policy must be bool")
     previous_start = -1
     for start, end in offsets:
         if any(type(x) is not int for x in (start, end)):
@@ -105,7 +114,9 @@ def project_bilou(
             if b > span.end:
                 raise AlignmentError("Tokenizer subtoken crosses span boundary")
             content_start = max(a, span.start)
-            if content_start < previous_content_end and not text[content_start:previous_content_end].isspace():
+            if (not allow_internal_token_overlaps
+                    and content_start < previous_content_end
+                    and not text[content_start:previous_content_end].isspace()):
                 raise AlignmentError("Ambiguous overlapping token offsets inside annotated span")
             previous_content_end = max(previous_content_end, b)
         if any(tags[i] != "O" for i in indexes):
