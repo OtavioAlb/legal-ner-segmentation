@@ -78,6 +78,10 @@ def test_probe_only_analyzes_failed_documents_and_never_exports_private_text(tmp
         {"task": "SEG", "status": "pending_review",
          "verdict": "individual_exact_roundtrip", "count": 1},
     ]
+    assert report["span_failure_reasons_by_task_and_status"] == [
+        {"task": "NER", "status": "consolidated",
+         "reason": "start_boundary", "count": 1},
+    ]
     serialized = json.dumps(report)
     assert "ABCDE" not in serialized
     assert "phase_1:a" not in serialized
