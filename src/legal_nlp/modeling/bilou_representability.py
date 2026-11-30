@@ -207,6 +207,7 @@ def analyze_representability(
             continue
         counts = Counter()
         by_group = Counter()
+        by_label = Counter()
         reasons = Counter()
         token_totals = Counter()
         for doc in docs:
@@ -220,6 +221,7 @@ def analyze_representability(
                     for row in records_by_doc_task.get((ident, task), []):
                         reasons["tokenizer_error"] += 1
                         by_group[(doc["phase"], task, row["status"], "tokenizer_error")] += 1
+                        by_label[(task, row["label"], row["status"], "tokenizer_error")] += 1
                 continue
             counts["documents_tokenized"] += 1
             token_totals["document_tokens"] += len(tokenized.input_ids)
@@ -236,6 +238,7 @@ def analyze_representability(
                         reason = _reason(exc)
                     reasons[reason] += 1
                     by_group[(*group, reason)] += 1
+                    by_label[(task, row["label"], row["status"], reason)] += 1
                     if i in conflicts:
                         counts["rows_with_structural_conflicts"] += 1
                         by_group[(*group, "structural_conflict")] += 1
@@ -252,6 +255,11 @@ def analyze_representability(
             "by_phase_task_status": [
                 {"phase": p, "task": task, "status": status, "category": category, "count": value}
                 for (p, task, status, category), value in sorted(by_group.items())
+            ],
+            "by_label_status": [
+                {"task": task, "label": label, "status": status,
+                 "category": category, "count": value}
+                for (task, label, status, category), value in sorted(by_label.items())
             ],
         })
     return {
