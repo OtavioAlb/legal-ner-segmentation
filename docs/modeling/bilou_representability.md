@@ -69,6 +69,33 @@ individual e ausência de conflitos geométricos locais. **Não é elegibilidade
 para treinamento**, não implica consenso entre avaliadores, não quantifica
 ausência de anotações nem produz seleção automática de regiões.
 
+## Diagnóstico adicional: recuperabilidade das sobreposições internas
+
+A análise do snapshot com 60 acórdãos mostrou elevada frequência de
+`token_offset_overlap` em segmentos longos, particularmente `SEG_FOLHA_ROSTO`,
+`SEG_RELATORIO` e `SEG_FUNDAMENTO_DECISAO`, para encoders que não são BERTimbau.
+
+O campo `internal_overlap_oracle_probe` é apenas uma **sonda geométrica**:
+para uma região anteriormente rejeitada por sobreposição interna não branca,
+constrói rótulos BILOU sintéticos/temporários a partir dos índices de tokens
+que a intersectam e testa se o decoder recupera exatamente os offsets da
+anotação. Os resultados são agregados por tarefa e label SEG:
+
+- `exact_oracle_roundtrip`: limites externos recuperáveis nesta sonda,
+  **não** equivalência semântica da sequência de tokens.
+- `not_exact_oracle_roundtrip`: nem a reconstrução geométrica simplificada
+  preservou os limites; exige inspeção técnica adicional.
+
+Importante: sobreposições internas continuam sendo rejeitadas pela projeção
+**estrita** `project_bilou`; a sonda não altera essa política, não autoriza
+incluir a região em treino e não elimina a necessidade de decodificação válida,
+proveniência, adjudicação ou rótulos negativos certificados. Comparações de
+representatividade histórica continuam usando o campo antigo
+`individually_representable`.
+
+Use um **novo nome de saída** após atualizar a branch, preservando os
+relatórios anteriores.
+
 ## Limitações
 
 - Conserva o diagnóstico de `consolidated` versus `pending_review`;
