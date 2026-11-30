@@ -148,12 +148,12 @@ def _is_conflicting(records: list[dict]) -> tuple[set[int], Counter]:
     for i, row in enumerate(records):
         by_sig[(row["label"], row["start"], row["end"])].append(i)
     duplicate_source_rows = sum(len(ix) - 1 for ix in by_sig.values())
-    for i, row in indexed:
-        for j, other in indexed:
-            if other["start"] >= row["end"]:
-                break
-            if i == j:
-                continue
+    starts = [row["start"] for _, row in indexed]
+    for position, (i, row) in enumerate(indexed):
+        # Inspect only later spans whose starts precede the current end.
+        # Avoid quadratic scans of nonoverlapping document regions.
+        cutoff = bisect_left(starts, row["end"], lo=position + 1)
+        for j, other in indexed[position + 1:cutoff]:
             if other["end"] <= row["start"]:
                 continue
             if (row["label"], row["start"], row["end"]) == (
