@@ -31,7 +31,7 @@ consolidações humanas anteriores.
 
 ```powershell
 git fetch origin
-git switch review/phase1-local-section-adjudication
+git switch ux/phase1-adjudication-concise
 git pull --ff-only
 
 python -m pytest tests/unit/test_phase1_local_adjudication.py -v
@@ -65,15 +65,15 @@ visíveis apenas na página local.
    escolhidos, permitindo editar offsets para a proposta.
 2. Indique se a proposta representa uma seção completa, um fragmento
    interno ou se deve permanecer pendente.
-3. Informe uma justificativa de pelo menos 20 caracteres e assinale
-   a confirmação explícita da análise humana.
-4. Clique **Registrar proposta**. Para exportar, clique em
-   **Exportar JSON de revisão**. O navegador salva o arquivo na pasta
+3. Se necessário, abra **Observação (opcional)** e acrescente um comentário.
+   Não há justificativa obrigatória nem checkbox de confirmação.
+4. Clique em **Salvar decisão**. Para exportar, clique em
+   **Exportar decisões (JSON)**. O navegador salva o arquivo na pasta
    padrão de downloads (mova-o manualmente para um diretório local
    protegido sob `data/processed`, não versionado).
 
 O JSON registra `document_id`, SHA-256 do texto, região selecionada
-como origem, label, offsets propostos, decisão e justificativa;
+como origem, label, offsets propostos, decisão e observação opcional;
 `status=proposed_review_only_not_gold` e
 `training_ready=false` são obrigatórios. Não existe botão de
 "aprovar gold" nem atualização do corpus.

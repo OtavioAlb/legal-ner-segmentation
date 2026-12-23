@@ -77,3 +77,23 @@ def test_unknown_document_rejected(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match="document ID not found"):
         mod.build_review_payload(tmp_path,tmp_path,tmp_path,tmp_path,tmp_path,
                                  tmp_path,tmp_path,tmp_path,tmp_path,"phase_1:phase1:300")
+
+
+def test_optional_note_and_short_decision_flow(tmp_path):
+    payload={
+        "training_ready": False, "document_id": "phase_1:phase1:300",
+        "text": "Texto de teste", "text_sha256": "x",
+        "verified_raw_export_sha256": {"texts": "a", "annotations": "b"},
+        "regions": [], "overlap_families": [],
+    }
+    target=tmp_path/"review.html"
+    mod.write_review_html(payload,target)
+    page=target.read_text(encoding="utf-8")
+    assert 'Observação (opcional)' in page
+    assert 'Salvar decisão' in page
+    assert 'Exportar decisões (JSON)' in page
+    assert 'id="confirmed"' not in page
+    assert 'reason.length<20' not in page
+    assert 'id="reason"' in page
+    assert 'if(!decision){alert(' in page
+    assert 'status:"proposed_review_only_not_gold"' in page

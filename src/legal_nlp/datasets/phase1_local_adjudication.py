@@ -116,7 +116,7 @@ main{display:grid;grid-template-columns:minmax(340px,38%) minmax(460px,1fr);gap:
 .panel{background:white;border:1px solid #d6dee8;border-radius:9px;padding:16px;min-width:0}
 h2{font-size:17px;margin:0 0 12px}h3{font-size:15px}label{font-weight:650;display:block;margin:12px 0 5px}
 select,input,textarea,button{font:inherit}select,input,textarea{width:100%;border:1px solid #a7b4c4;padding:9px;border-radius:5px;background:#fff}
-textarea{min-height:76px}button{padding:9px 13px;border:0;border-radius:5px;cursor:pointer;background:#265c90;color:white}
+textarea{min-height:65px}details{margin:12px 0}summary{cursor:pointer;color:#445c70}details textarea{margin-top:9px}button{padding:9px 13px;border:0;border-radius:5px;cursor:pointer;background:#265c90;color:white}
 button:disabled{background:#abb4bf;cursor:not-allowed}.muted{color:#556575;font-size:13px}
 #text{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.7 ui-monospace,Consolas,monospace;
 max-height:75vh;overflow:auto;padding:12px;background:#f7f9fc;border:1px solid #dbe3ec;border-radius:6px}
@@ -140,10 +140,10 @@ footer{margin:8px 14px 20px;color:#4e6274;font-size:12px}
 <h3>Proveniência e avaliações</h3><div id="evidence" class="muted">Selecione uma região.</div>
 </section>
 <section class="panel">
-<h2>2. Texto integral e proposta humana</h2>
+<h2>2. Revisar e registrar decisão</h2>
 <p class="muted">Os offsets são <code>[start,end)</code>. A visualização destaca a região selecionada; o texto permanece intacto.</p>
 <div id="text"></div>
-<div class="warn"><b>Revisão, não gold.</b> Delimitação mais longa ou aprovação por vários avaliadores não comprova seção completa. Verifique o início, o fim, a próxima seção e as regiões de outras labels.</div>
+<p class="muted">Confira o trecho e as avaliações. A seleção é uma proposta local, não um target gold.</p>
 <label for="decision-label">Label da seção proposta</label><select id="decision-label"></select>
 <div style="display:flex;gap:10px">
 <div style="flex:1"><label for="start">Início</label><input id="start" type="number" min="0" step="1"></div>
@@ -154,12 +154,12 @@ footer{margin:8px 14px 20px;color:#4e6274;font-size:12px}
 <option value="propose_complete_section">Propor como seção completa</option>
 <option value="fragment_or_internal">Fragmento/segmento interno; não eleger</option>
 <option value="requires_further_review">Manter pendente</option></select>
-<label for="reason">Justificativa com base no conteúdo e nas avaliações</label>
-<textarea id="reason" placeholder="Explique os limites e o tratamento das propostas concorrentes."></textarea>
-<label><input id="confirmed" type="checkbox" style="width:auto"> Conferi o trecho integral, os limites e os votos; esta é apenas uma proposta de revisão.</label>
-<button id="add">Registrar proposta</button>
-<h3>Propostas nesta sessão</h3><div id="decisions" class="muted">Nenhuma.</div>
-<button id="export" disabled>Exportar JSON de revisão</button>
+<details><summary>Observação (opcional)</summary>
+<textarea id="reason" placeholder="Opcional: motivo de alteração, dúvidas ou observações."></textarea>
+</details>
+<button id="add">Salvar decisão</button>
+<h3>Decisões registradas nesta sessão</h3><div id="decisions" class="muted">Nenhuma.</div>
+<button id="export" disabled>Exportar decisões (JSON)</button>
 </section></main>
 <footer>Uso local: não envie este HTML, seus comentários ou o JSON resultante para repositórios públicos.</footer>
 <script id="dataset" type="application/json">__PAYLOAD__</script>
@@ -232,9 +232,7 @@ $("add").addEventListener("click",()=>{
  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>textChars.length||start>=end){
    alert("Offsets inválidos para o documento de origem.");return
  }
- if(!decision||reason.length<20||!$("confirmed").checked){
-   alert("Informe decisão, justificativa de pelo menos 20 caracteres e confirmação explícita.");return
- }
+ if(!decision){alert("Selecione a decisão para registrar.");return}
  if(decisions.some(d=>d.selected_source_region_id===active)){alert("Já há proposta para esta região; remova-a antes de registrar outra.");return}
  decisions.push({
     schema_version:"1.0.0",document_id:data.document_id,
@@ -245,7 +243,7 @@ $("add").addEventListener("click",()=>{
     explicit_human_review_confirmed:true,
     status:"proposed_review_only_not_gold",training_ready:false
  });
- $("confirmed").checked=false;$("reason").value="";$("decision").value="";
+ $("reason").value="";$("decision").value="";
  renderDecisions();
 });
 function renderDecisions(){
