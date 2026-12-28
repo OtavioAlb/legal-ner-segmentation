@@ -42,9 +42,19 @@ def _read_json(path: Path) -> dict:
 
 
 def _verified_inventory_files(source: Path, manifest: dict) -> dict[str, str]:
-    expected = manifest.get("output_sha256")
-    _check(isinstance(expected, dict) and bool(expected),
+    stored = manifest.get("output_sha256")
+    _check(isinstance(stored, dict) and bool(stored),
            "Manifest has no output file checksums")
+    expected = {}
+    for key, digest in stored.items():
+        _check(isinstance(key, str), "Invalid manifest relative path")
+        # The generator uses str(Path.relative_to(...)): Windows emits backslashes.
+        normalized = key.replace("\\", "/")
+        parts = PurePosixPath(normalized)
+        _check(not parts.is_absolute() and ".." not in parts.parts
+               and parts.as_posix() == normalized
+               and normalized not in expected, "Unsafe or repeated manifest path")
+        expected[normalized] = digest
     actual_paths = set()
     for path in source.rglob("*"):
         _check(not path.is_symlink(), "Symlink in provisional snapshot")
