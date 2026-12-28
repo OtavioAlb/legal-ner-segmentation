@@ -154,13 +154,28 @@ def build_phase2_ab_protocol(
     _require(preflight["report"]["training_ready"] is False,
              "Expected provisional, positive-only source")
     partition = phase2_group_folds(docs, spans, seed=seed, folds=folds)
+    phase2_ids = {doc["document_id"] for doc in docs if doc["phase"] == "phase_2"}
+    positive_keys = {
+        (row["document_id"], row["region_id"])
+        for row in spans if row["task"] == "NER" and row["phase"] == "phase_2"
+    }
+    _require(len(positive_keys) == 1138, "Repeated Phase-2 NER positive identities")
     overlap = [p for p in preflight["overlap_rows"]
-               if p["task"] == "NER"
-               and any(d["document_id"] == p["document_id"]
-                       for d in docs if d["phase"] == "phase_2")]
+               if p["task"] == "NER" and p["document_id"] in phase2_ids]
     _require(len(overlap) == 31, "Unexpected Phase-2 NER overlap pairs")
-    involved = {(p["document_id"], rid) for p in overlap
-                for rid in (p["left_region_id"], p["right_region_id"])}
+    seen_pairs = set()
+    involved = set()
+    for pair in overlap:
+        docid = pair["document_id"]
+        left, right = pair["left_region_id"], pair["right_region_id"]
+        _require(left != right, "Phase-2 overlap cannot refer to the same span twice")
+        _require((docid, left) in positive_keys and (docid, right) in positive_keys,
+                 "Phase-2 overlap references missing positive NER region")
+        signature = (docid, *sorted((left, right)))
+        _require(signature not in seen_pairs, "Repeated Phase-2 NER overlap pair")
+        seen_pairs.add(signature)
+        involved.add((docid, left))
+        involved.add((docid, right))
     _require(len(involved) == 45, "Unexpected count of overlapping Phase-2 NER spans")
     return {
         "schema_version": SCHEMA,
