@@ -13,6 +13,7 @@ import random
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Sequence
 
 from ..io.jsonl import read_jsonl
@@ -23,6 +24,7 @@ from .phase2_ner_a_train import (
 )
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .provisional_preflight import assess_provisional_corpus
+from .progress import ProgressReporter
 
 TrainingRow = tuple[PreparedWindow, list[int]]
 
@@ -31,6 +33,7 @@ def prepare_full_training(
     tokenizer: Any, docs: list[dict], train_ids: set[str], held_out_ids: set[str],
     annotations: dict[str, list[dict]], overlaps: dict[str, set[str]],
     vocabulary: list[str], *, max_length: int, stride: int, pseudo_o_per_window: int,
+    on_document: Callable[[], None] | None = None,
 ) -> tuple[list[TrainingRow], dict]:
     """Keep every positive-bearing window from every eligible training document."""
     _require(bool(train_ids) and bool(held_out_ids) and train_ids.isdisjoint(held_out_ids),
@@ -63,6 +66,8 @@ def prepare_full_training(
                      "Duplicate or foreign training window")
             seen_windows.add(identity)
             all_rows.append((window, targets))
+        if on_document is not None:
+            on_document()
     _require(bool(all_rows), "No eligible positive-bearing training windows")
     actual = Counter(target for _, targets in all_rows for target in targets)
     actual_positive = sum(n for tag, n in actual.items() if tag > 0)
@@ -159,6 +164,7 @@ def train_epochs(
     epochs: int, batch_size: int, pad_token_id: int, vocab_size: int,
     weak_o_weight: float, device: str, seed: int,
     on_epoch: Callable[[dict], None] | None = None,
+    on_step: Callable[[dict], None] | None = None,
 ) -> list[dict]:
     """Fixed-budget SGD; no early stopping, held-out inference or model selection."""
     _require(type(epochs) is int and 1 <= epochs <= 50, "Invalid fixed training epochs")
@@ -166,6 +172,9 @@ def train_epochs(
     expected_pos = sum(n for t, n in expected.items() if t > 0)
     history = []
     for epoch in range(epochs):
+        if device == "cuda":
+            torch.cuda.synchronize()
+        epoch_started = perf_counter()
         model.train()
         totals = Counter()
         seen = set()
@@ -209,12 +218,22 @@ def train_epochs(
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0,
                                           error_if_nonfinite=True)
             optimizer.step()
+            if on_step is not None:
+                on_step({
+                    "epoch": epoch + 1, "step_in_epoch": totals["steps"],
+                    "mean_balanced_train_loss_so_far": totals["loss_sum"] / totals["steps"],
+                })
         _require(len(seen) == len(rows) == totals["windows"]
                  and totals["positive_targets"] == expected_pos
                  and totals["weak_o_targets"] == expected[0],
                  "Incomplete epoch supervision/coverage")
+        if device == "cuda":
+            torch.cuda.synchronize()
+        elapsed = perf_counter() - epoch_started
         row = {
             "epoch": epoch + 1, "train_steps": totals["steps"],
+            "epoch_elapsed_seconds": elapsed,
+            "seconds_per_optimizer_step": elapsed / totals["steps"],
             "windows_trained": totals["windows"],
             "positive_token_targets": totals["positive_targets"],
             "weak_o_token_targets": totals["weak_o_targets"],
@@ -275,9 +294,13 @@ def run_full_training(
     acknowledge_weak_o: bool = False, seed: int = 42, max_length: int = 512,
     stride: int = 128, learning_rate: float = 2e-5, device: str = "cpu",
     allow_download: bool = False, evaluate_held_out: bool = False,
-    use_mlflow: bool = False,
+    use_mlflow: bool = False, progress_mode: str = "off",
 ) -> dict:
     """Train on all eligible windows of the fixed Phase-2 training partition."""
+    started = perf_counter()
+    progress = ProgressReporter(progress_mode)
+    timings: dict[str, float] = {}
+    stage_started = started
     _require((experiment == "NER01" and encoder == "bertimbau") or
              (experiment == "NER02" and encoder in ENCODERS and encoder != "bertimbau"),
              "Unregistered experiment/encoder combination")
@@ -307,6 +330,8 @@ def run_full_training(
                                                  seed=42, folds=5)
     _require(contract == expected_contract, "Silver contract stale or altered")
     train_ids, held_ids = fold_partition(contract, documents, fold=held_out_fold)
+    timings["source_validation_seconds"] = perf_counter() - stage_started
+    stage_started = perf_counter()
     tokenizer = load_fast_tokenizer(ENCODERS[encoder], allow_download=allow_download)
     vocabulary = label_vocabulary(json.loads(
         (snapshot / "effective_labels.json").read_text(encoding="utf-8"))["labels"])
@@ -318,15 +343,21 @@ def run_full_training(
     for pair in preflight["overlap_rows"]:
         if pair["task"] == "NER" and pair["document_id"] in train_ids | held_ids:
             overlaps[pair["document_id"]].update((pair["left_region_id"], pair["right_region_id"]))
-    rows, coverage = prepare_full_training(
-        tokenizer, documents, train_ids, held_ids, annotations, overlaps, vocabulary,
-        max_length=max_length, stride=stride, pseudo_o_per_window=pseudo_o_per_window,
-    )
+    timings["tokenizer_and_annotation_setup_seconds"] = perf_counter() - stage_started
+    stage_started = perf_counter()
+    with progress.bar(total=len(train_ids), desc="Preparing train documents", unit="doc") as bar:
+        rows, coverage = prepare_full_training(
+            tokenizer, documents, train_ids, held_ids, annotations, overlaps, vocabulary,
+            max_length=max_length, stride=stride, pseudo_o_per_window=pseudo_o_per_window,
+            on_document=lambda: bar.update(1),
+        )
+    timings["training_target_preparation_seconds"] = perf_counter() - stage_started
     _require(sum(len(annotations[i]) for i in train_ids | held_ids) ==
              contract["ner_positive_spans"], "Known positive inventory mismatch")
     if pseudo_o_per_window:
         _require(coverage["weak_o_token_targets_per_epoch"] > 0,
                  "Configured weak O but no eligible heuristic-O targets")
+    stage_started = perf_counter()
     try:
         import torch
         from transformers import AutoModelForTokenClassification
@@ -344,14 +375,19 @@ def run_full_training(
         ignore_mismatched_sizes=True,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
-    print(json.dumps({
+    if device == "cuda":
+        torch.cuda.synchronize()
+    timings["model_optimizer_setup_seconds"] = perf_counter() - stage_started
+    progress.write(json.dumps({
         "event": "training_prepared", "epochs": epochs,
         "eligible_training_windows": coverage["eligible_training_windows"],
         "train_documents_contributing": coverage["train_documents_contributing"],
         "positive_token_targets_per_epoch": coverage["positive_token_targets_per_epoch"],
         "weak_o_token_targets_per_epoch": coverage["weak_o_token_targets_per_epoch"],
         "optimizer_steps_per_epoch": math.ceil(len(rows) / batch_size),
-    }), flush=True)
+        "total_optimizer_steps": epochs * math.ceil(len(rows) / batch_size),
+        "elapsed_setup_seconds": perf_counter() - started,
+    }))
     params = {
         "experiment": experiment, "encoder": encoder, "phase": "phase_2",
         "held_out_fold": held_out_fold, "epochs": epochs, "batch_size": batch_size,
@@ -367,16 +403,28 @@ def run_full_training(
             run_id = tracker["run_id"]
 
         def on_epoch(row):
-            print(json.dumps({"event": "epoch_completed", **row}), flush=True)
+            progress.write(json.dumps({"event": "epoch_completed", **row}))
             if tracker:
                 tracker["log_metrics"]({k: v for k, v in row.items()
                                         if k != "epoch" and v is not None}, step=row["epoch"])
 
-        history = train_epochs(
-            model, optimizer, torch, rows, epochs=epochs, batch_size=batch_size,
-            pad_token_id=tokenizer.pad_token_id, vocab_size=len(vocabulary),
-            weak_o_weight=weak_o_weight, device=device, seed=seed, on_epoch=on_epoch,
-        )
+        stage_started = perf_counter()
+        total_steps = epochs * math.ceil(len(rows) / batch_size)
+        with progress.bar(total=total_steps, desc="Training epoch 1/" + str(epochs),
+                          unit="step") as bar:
+            def on_step(row):
+                bar.set_description_str(f"Training epoch {row['epoch']}/{epochs}", refresh=False)
+                bar.set_postfix(loss=f"{row['mean_balanced_train_loss_so_far']:.4f}",
+                                refresh=False)
+                bar.update(1)
+
+            history = train_epochs(
+                model, optimizer, torch, rows, epochs=epochs, batch_size=batch_size,
+                pad_token_id=tokenizer.pad_token_id, vocab_size=len(vocabulary),
+                weak_o_weight=weak_o_weight, device=device, seed=seed, on_epoch=on_epoch,
+                on_step=on_step,
+            )
+        timings["training_seconds"] = perf_counter() - stage_started
         if evaluate_held_out:
             model.eval()
             raw = Counter()
@@ -393,11 +441,16 @@ def run_full_training(
                         raw["argmax_o"] += value == 0
                 return logits.tolist()
 
-            with torch.no_grad():
+            stage_started = perf_counter()
+            with (torch.no_grad(),
+                  progress.bar(total=len(held_ids), desc="Evaluating holdout documents",
+                               unit="doc") as bar):
                 evaluation = evaluate_positive_holdout(
                     tokenizer, documents, train_ids, held_ids, annotations, overlaps,
                     vocabulary, predict_window, max_length=max_length, stride=stride,
+                    on_document=lambda: bar.update(1),
                 )
+            timings["heldout_evaluation_seconds"] = perf_counter() - stage_started
             _require(raw["tokens"] == evaluation["subtokens_evaluated"],
                      "Holdout raw-token accounting mismatch")
             _require(evaluation["known_positive_spans"] +
@@ -412,7 +465,11 @@ def run_full_training(
                         "unadjudicated_predictions", "raw_argmax_o_rate")
                 tracker["log_metrics"]({f"heldout_{k}": evaluation[k] for k in keys
                                         if evaluation[k] is not None}, step=epochs)
+        if tracker:
+            tracker["log_metrics"](timings, step=epochs)
+    timings["total_elapsed_seconds"] = perf_counter() - started
     steps = sum(row["train_steps"] for row in history)
+    timings["mean_seconds_per_optimizer_step"] = timings["training_seconds"] / steps
     return {
         "schema_version": "phase2_ner_a_silver_balanced_full_train.v1",
         "kind": "exploratory_fixed_budget_silver_train_not_benchmark",
@@ -423,6 +480,7 @@ def run_full_training(
         "mean_balanced_train_loss": sum(row["mean_balanced_train_loss"] * row["train_steps"]
                                          for row in history) / steps,
         "epoch_history": history, "all_eligible_windows_per_epoch": True,
+        "timings": timings, "progress_enabled": progress.enabled,
         "weak_o_is_heuristic_not_verified": bool(pseudo_o_per_window),
         "held_out_evaluation_performed": evaluate_held_out,
         "held_out_evaluation": evaluation,
@@ -454,6 +512,8 @@ def main() -> None:
     parser.add_argument("--allow-download", action="store_true")
     parser.add_argument("--evaluate-held-out", action="store_true")
     parser.add_argument("--mlflow", action="store_true", help="Track aggregate metrics locally")
+    parser.add_argument("--progress", choices=("auto", "on", "off"), default="auto",
+                        help="tqdm progress on stderr (auto enables in interactive terminals)")
     args = parser.parse_args()
     root, target = Path("data/processed").resolve(), args.output.resolve()
     _require(target.is_relative_to(root) and target.suffix == ".json"
@@ -467,6 +527,7 @@ def main() -> None:
         acknowledge_weak_o=args.acknowledge_weak_o, seed=args.seed,
         learning_rate=args.learning_rate, device=args.device, allow_download=args.allow_download,
         evaluate_held_out=args.evaluate_held_out, use_mlflow=args.mlflow,
+        progress_mode=args.progress,
     )
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
@@ -477,6 +538,7 @@ def main() -> None:
         "train_documents_without_eligible_windows", "positive_token_targets_per_epoch",
         "weak_o_token_targets_per_epoch", "mean_balanced_train_loss",
         "held_out_evaluation_performed", "training_ready", "mlflow_local_run_id",
+        "timings", "progress_enabled",
     )
     summary = {k: report[k] for k in keys}
     if args.evaluate_held_out:
