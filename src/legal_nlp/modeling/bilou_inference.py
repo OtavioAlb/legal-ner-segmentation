@@ -39,14 +39,15 @@ def constrained_bilou_decode(
         return []
     if any(len(row) != len(vocab) for row in scores):
         raise ValueError("Logit width does not match BILOU vocabulary")
-    # Viterbi recurrence. O/L/U are complete; B/I are open and can only
-    # transition to the same-label I or L. End states must be complete.
-    def legal(prev: int, current: int) -> bool:
-        pp, pl = parsed[prev]
-        cp, cl = parsed[current]
-        if pp in {"O", "L", "U"}:
-            return cp in {"O", "B", "U"}
-        return cp in {"I", "L"} and pl == cl
+    # Viterbi recurrence in O(tokens * vocabulary). All complete states
+    # have identical outgoing transitions, while open states can only
+    # continue/close the same label. Preserve the previous tie rule: the
+    # first vocabulary index among equal-scoring legal predecessors wins.
+    complete = [i for i, (prefix, _) in enumerate(parsed) if prefix in {"O", "L", "U"}]
+    open_by_label: dict[str, list[int]] = {}
+    for i, (prefix, label) in enumerate(parsed):
+        if prefix in {"B", "I"} and label is not None:
+            open_by_label.setdefault(label, []).append(i)
 
     neg_inf = float("-inf")
     previous = [
@@ -57,13 +58,12 @@ def constrained_bilou_decode(
     for row in scores[1:]:
         current_scores = [neg_inf] * len(vocab)
         pointers = [-1] * len(vocab)
-        for j, value in enumerate(row):
-            valid_predecessors = [
-                i for i in range(len(vocab))
-                if previous[i] != neg_inf and legal(i, j)
-            ]
-            if valid_predecessors:
-                best = max(valid_predecessors, key=lambda i: previous[i])
+        best_complete = max(complete, key=lambda i: previous[i])
+        best_open = {label: max(indices, key=lambda i: previous[i])
+                     for label, indices in open_by_label.items()}
+        for j, (value, (prefix, label)) in enumerate(zip(row, parsed)):
+            best = best_complete if prefix in {"O", "B", "U"} else best_open[label]
+            if previous[best] != neg_inf:
                 current_scores[j] = previous[best] + float(value)
                 pointers[j] = best
         previous = current_scores
@@ -82,3 +82,4 @@ def constrained_bilou_decode(
             raise ValueError("Broken BILOU traceback")
         path.append(current)
     return [vocab[i] for i in reversed(path)]
+
