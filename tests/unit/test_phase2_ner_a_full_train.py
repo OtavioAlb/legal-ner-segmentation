@@ -216,6 +216,13 @@ class TorchTrainingTests(unittest.TestCase):
         self.assertFalse(result["training_ready"])
         self.assertIsNone(result["f1"])
         self.assertTrue(all(row["windows_trained"] == 3 for row in result["epoch_history"]))
+        self.assertTrue(all(row["epoch_elapsed_seconds"] > 0
+                            for row in result["epoch_history"]))
+        self.assertGreater(result["timings"]["training_seconds"], 0)
+        self.assertGreater(result["timings"]["heldout_evaluation_seconds"], 0)
+        self.assertGreaterEqual(result["timings"]["total_elapsed_seconds"],
+                                result["timings"]["training_seconds"])
+        self.assertFalse(result["progress_enabled"])
 
 
 if __name__ == "__main__":
