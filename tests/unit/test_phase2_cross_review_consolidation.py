@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 from legal_nlp.datasets.phase2_cross_review_consolidation import consolidate, write_csv
+from legal_nlp.datasets.provisional_corpus import build_provisional_corpus
+from legal_nlp.io.jsonl import read_jsonl, write_jsonl
 
 ACTIVE = "ENT_PARTE_ATIVA"
 PASSIVE = "ENT_PARTE_PASSIVA"
@@ -167,6 +169,87 @@ class TestCrossReview(unittest.TestCase):
         p.write_text(p.read_text(encoding="utf-8-sig").splitlines()[0] + "\n")
         with self.assertRaisesRegex(ValueError, "New region coverage"):
             self.run_consolidation()
+
+class TestProvisionalCorpus(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.inputs, self.taxonomy, self.projects, _ = fixture(self.root)
+        self.legacy = "SEG_DECISAO_VOTO_VENCEDOR"
+        self.target = "ENT_DECISAO_VOTO_VENCEDOR"
+        config = json.loads(self.taxonomy.read_text())
+        config["schema_version"] = "test"
+        config["labels"].extend([self.legacy, self.target])
+        self.taxonomy.write_text(json.dumps(config))
+        self.phase1 = self.root / "p1.jsonl"
+        self.document = {"document_id": "phase1:one", "idacordao": "p1",
+                         "text": "synthetic vote",
+                         "text_sha256": hashlib.sha256(b"synthetic vote").hexdigest(),
+                         "spans": {
+                             "NER": [dict(logical_span_id="n1", label=self.target, start=0, end=9,
+                                          provenance={"source": "n"})],
+                             "SEG": [dict(logical_span_id="s1", label=self.legacy, start=0, end=9,
+                                          provenance={"source": "s"})]}}
+        write_jsonl(self.phase1, [self.document])
+
+    def run_build(self, name="integrated"):
+        return build_provisional_corpus(self.phase1, self.inputs, self.projects,
+                self.taxonomy, self.root / name, version="synthetic", expected_phase1=1, expected_phase2=1)
+
+    def test_mapping_lineage_counts_and_repeatability(self):
+        m = self.run_build()
+        out = self.root / "integrated"
+        rows = read_jsonl(out / "annotations.jsonl")
+        self.assertEqual(m["annotation_count"], 4)
+        self.assertEqual(m["document_count"], 2)
+        self.assertEqual(m["mapped_phase1_rows"], {self.legacy: 1})
+        self.assertEqual(m["exact_duplicates_removed"], 1)
+        self.assertFalse(m["training_ready"])
+        self.assertEqual(m["unlabeled_policy"], "unknown_not_negative")
+        self.assertEqual(m["phase2_pending_new_cases"], {"etapa_3_coincidencia_exata": 1})
+        self.assertEqual(m["phase2_pending_adjudication"], 1)
+        r = next(row for row in rows if row["label"] == self.target)
+        self.assertEqual({p["source_label"] for p in r["provenance"]["sources"]},
+                         {self.legacy, self.target})
+        self.assertNotIn(self.legacy, {row["label"] for row in rows})
+        with (out / "phase2_evidence/frequencias_por_label.csv").open(encoding="utf-8-sig") as f:
+            self.assertNotIn(self.legacy, {r["label"] for r in csv.DictReader(f)})
+        self.assertEqual(m, self.run_build("again"))
+        self.assertEqual({str(p.relative_to(out)): p.read_bytes() for p in out.rglob("*") if p.is_file()},
+                         {str(p.relative_to(self.root / "again")): p.read_bytes()
+                          for p in (self.root / "again").rglob("*") if p.is_file()})
+        with self.assertRaises(FileExistsError):
+            self.run_build()
+
+    def test_rejects_bad_phase1_text_hash(self):
+        self.document["text_sha256"] = "incorrect"
+        write_jsonl(self.phase1, [self.document])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.run_build()
+        self.assertFalse((self.root / "integrated").exists())
+
+    def test_rejects_duplicate_cross_phase_identity(self):
+        self.document["idacordao"] = DOC
+        write_jsonl(self.phase1, [self.document])
+        with self.assertRaisesRegex(ValueError, "Duplicate document"):
+            self.run_build()
+
+    def test_rejects_missing_effective_target(self):
+        config = json.loads(self.taxonomy.read_text())
+        config["labels"].remove(self.target)
+        self.taxonomy.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "canonical target"):
+            self.run_build()
+
+    def test_rejects_legacy_phase2_final_label(self):
+        # Change the custom decision, not the raw reviewed geometry.
+        p = self.inputs / "decisoes/synthetic.json"
+        d = json.loads(p.read_text())
+        d["decisions"][0]["final_annotation"]["label"] = self.legacy
+        p.write_text(json.dumps(d))
+        with self.assertRaisesRegex(ValueError, "Label desconhecida"):
+            self.run_build()
 
 
 if __name__ == "__main__":
