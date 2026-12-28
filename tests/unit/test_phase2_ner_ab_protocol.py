@@ -31,7 +31,7 @@ def synthetic_inventory():
     for i in range(1138):
         rows.append({
             "task": "NER", "phase": "phase_2",
-            "document_id": phase2_ids[i % 35],
+            "document_id": phase2_ids[0] if i < 45 else phase2_ids[i % 35],
             "region_id": f"r{i}", "label": f"ENT_SYNTH_{i % 54}",
         })
     pairs = []
@@ -43,11 +43,11 @@ def synthetic_inventory():
             left, right = 15 + 2*(i-14), 16 + 2*(i-14)
         else:
             left, right = (0, 2) if i == 29 else (3, 5)
-        # A/B checks only count unique ids per doc, not global IDs.
+        # All 45 test references resolve to actual positives in one document.
         pairs.append({
             "task": "NER", "document_id": phase2_ids[0],
-            "left_region_id": f"pair{left}",
-            "right_region_id": f"pair{right}",
+            "left_region_id": f"r{left}",
+            "right_region_id": f"r{right}",
         })
     return docs, rows, pairs
 
@@ -91,5 +91,20 @@ def test_arm_contract_requires_exact_phase2_overlap_evidence():
     assert result["negative_O_labels_certified"] == 0
     assert result["training_ready"] is False
     assert result["no_manual_review_required"] is True
-    with pytest.raises(ValueError, match="31"):
+    with pytest.raises(ValueError, match="overlap pairs"):
         build_phase2_ab_protocol({**preflight, "overlap_rows": pairs[:-1]}, docs, spans)
+
+def test_overlap_pairs_reject_orphan_and_self_reference():
+    docs, spans, pairs = synthetic_inventory()
+    preflight = {
+        "report": {"training_ready": False, "source_manifest_sha256": "a"*64},
+        "overlap_rows": pairs,
+    }
+    orphan = [dict(p) for p in pairs]
+    orphan[0]["left_region_id"] = "nonexistent_positive"
+    with pytest.raises(ValueError, match="missing positive"):
+        build_phase2_ab_protocol({**preflight, "overlap_rows": orphan}, docs, spans)
+    self_ref = [dict(p) for p in pairs]
+    self_ref[0]["right_region_id"] = self_ref[0]["left_region_id"]
+    with pytest.raises(ValueError, match="same span twice"):
+        build_phase2_ab_protocol({**preflight, "overlap_rows": self_ref}, docs, spans)
