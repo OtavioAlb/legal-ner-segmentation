@@ -19,6 +19,7 @@ from .hf_tokenizer_adapter import (
     decode_bilou, encode_windows, load_fast_tokenizer, tokenize_document,
 )
 from .ner03_span_probe import _geometry
+from .phase2_ner_a_heldout import evaluate_heldout_documents
 from .phase2_ner_ab_protocol import ENCODERS, SCHEMA as CONTRACT_SCHEMA
 from .provisional_preflight import assess_provisional_corpus
 from .token_alignment import AlignmentError, Span, project_bilou
@@ -184,9 +185,9 @@ def train_fold_smoke(
     pseudo_o_per_window: int = 0, acknowledge_weak_o: bool = False,
     allow_download: bool = False, device: str = "cpu",
     max_length: int = 512, stride: int = 128, learning_rate: float = 2e-5,
-    seed: int = 42,
+    seed: int = 42, evaluate_heldout: bool = False,
 ) -> dict:
-    """Run one real training epoch; no model persistence or held-out evaluation."""
+    """Run one real training epoch; optional held-out observed-positive evaluation."""
     _require((experiment == "NER01" and encoder == "bertimbau") or
              (experiment == "NER02" and encoder in ENCODERS and encoder != "bertimbau"),
              "Unregistered experiment/encoder combination")
@@ -271,6 +272,18 @@ def train_fold_smoke(
         output.loss.backward()
         optimizer.step()
         losses.append(float(output.loss.detach().cpu().item()))
+    heldout_report = None
+    if evaluate_heldout:
+        eval_docs = [d for d in docs if d["document_id"] in held_out_ids]
+        eval_positives = [a for a in read_jsonl(snapshot / "annotations.jsonl")
+                          if a["task"] == "NER" and a["document_id"] in held_out_ids]
+        eval_overlaps = [p for p in preflight["overlap_rows"]
+                         if p["task"] == "NER" and p["document_id"] in held_out_ids]
+        _require(len(eval_docs) == len(held_out_ids), "Missing held-out documents")
+        heldout_report = evaluate_heldout_documents(
+            model, tokenizer, eval_docs, eval_positives, eval_overlaps, vocab,
+            device=device, max_length=max_length, stride=stride,
+        )
     return {
         "schema_version": "phase2_ner_a_silver_train_smoke.v1",
         "kind": "real_hf_weak_supervision_train_smoke_no_evaluation",
@@ -287,12 +300,15 @@ def train_fold_smoke(
         "source_overlap_spans_not_used_as_flat_targets": True,
         "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
         "counts": dict(sorted(totals.items())),
-        "held_out_evaluation_performed": False, "f1": None,
+        "held_out_evaluation_performed": evaluate_heldout,
+        "held_out_observed_positive_diagnostics": heldout_report,
+        "f1": None,
         "model_checkpoint_saved": False, "gold_approved": False,
         "training_ready": False,
         "interpretation": (
-            "Real private Phase-2 optimizer smoke only. No evaluation or scientific "
-            "benchmark. Provisional process linkage may leak; weak O is not certified."
+            "Real private Phase-2 optimizer smoke with optional evaluation against "
+            "observed positives only; not scientific gold recall/F1. Provisional "
+            "process linkage may leak; weak O is not certified."
         ),
     }
 
@@ -310,6 +326,7 @@ def main() -> None:
     parser.add_argument("--acknowledge-weak-o", action="store_true")
     parser.add_argument("--allow-download", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--evaluate-heldout", action="store_true")
     args = parser.parse_args()
     root = Path("data/processed").resolve()
     target = args.output.resolve()
@@ -323,6 +340,7 @@ def main() -> None:
         pseudo_o_per_window=args.pseudo_o_per_window,
         acknowledge_weak_o=args.acknowledge_weak_o,
         allow_download=args.allow_download, device=args.device,
+        evaluate_heldout=args.evaluate_heldout,
     )
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
@@ -332,7 +350,11 @@ def main() -> None:
         "held_out_fold": report["held_out_fold"],
         "train_steps": report["train_steps"],
         "mean_train_loss": report["mean_train_loss"],
-        "held_out_evaluation_performed": False,
+        "held_out_evaluation_performed": report["held_out_evaluation_performed"],
+        "observed_positive_recall": (
+            report["held_out_observed_positive_diagnostics"]["observed_positive_recall"]
+            if report["held_out_observed_positive_diagnostics"] is not None else None
+        ),
         "training_ready": False, "output": str(target),
     }, ensure_ascii=False, indent=2))
 
