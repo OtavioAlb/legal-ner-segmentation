@@ -12,7 +12,7 @@ import json
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..io.jsonl import read_jsonl
 from .hf_tokenizer_adapter import (
@@ -185,7 +185,7 @@ def evaluate_positive_holdout(
     tokenizer: Any, docs: list[dict], train_ids: set[str], held_out_ids: set[str],
     annotation_by_doc: dict[str, list[dict]], overlap_by_doc: dict[str, set[str]],
     vocabulary: list[str], predict_window: WindowScores,
-    *, max_length: int, stride: int,
+    *, max_length: int, stride: int, on_document: Callable[[], None] | None = None,
 ) -> dict:
     """Exclusive Phase-2 holdout inference; aggregate-only positive-known scoring."""
     _require(bool(held_out_ids) and bool(train_ids) and train_ids.isdisjoint(held_out_ids),
@@ -231,6 +231,8 @@ def evaluate_positive_holdout(
         known.update(reference)
         representable.update(projected)
         projection_counts.update(counts)
+        if on_document is not None:
+            on_document()
     _require(totals["documents_evaluated"] == len(held_out_ids),
              "Incomplete held-out inference")
     metrics = positive_known_scores(
