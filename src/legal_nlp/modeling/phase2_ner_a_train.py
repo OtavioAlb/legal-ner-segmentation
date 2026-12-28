@@ -20,6 +20,9 @@ from .hf_tokenizer_adapter import (
 )
 from .ner03_span_probe import _geometry
 from .phase2_ner_ab_protocol import ENCODERS, SCHEMA as CONTRACT_SCHEMA
+from .phase2_ner_a_evaluation import (
+    WindowScores, infer_document_spans, positive_known_scores, reference_from_projected_rows,
+)
 from .provisional_preflight import assess_provisional_corpus
 from .token_alignment import AlignmentError, Span, project_bilou
 
@@ -178,15 +181,90 @@ def prepare_silver_doc(
     return prepared, dict(sorted(counts.items()))
 
 
+def evaluate_positive_holdout(
+    tokenizer: Any, docs: list[dict], train_ids: set[str], held_out_ids: set[str],
+    annotation_by_doc: dict[str, list[dict]], overlap_by_doc: dict[str, set[str]],
+    vocabulary: list[str], predict_window: WindowScores,
+    *, max_length: int, stride: int,
+) -> dict:
+    """Exclusive Phase-2 holdout inference; aggregate-only positive-known scoring."""
+    _require(bool(held_out_ids) and bool(train_ids) and train_ids.isdisjoint(held_out_ids),
+             "Held-out evaluation overlaps training or has an empty partition")
+    selected_docs = [doc for doc in docs if doc["document_id"] in held_out_ids]
+    _require(len(selected_docs) == len(held_out_ids)
+             and {d["document_id"] for d in selected_docs} == held_out_ids
+             and all(d["phase"] == "phase_2" for d in selected_docs),
+             "Held-out document selection is invalid")
+    known: set[Span] = set()
+    representable: set[Span] = set()
+    predictions: set[Span] = set()
+    totals = Counter()
+    projection_counts = Counter()
+    for doc in sorted(selected_docs, key=lambda d: d["document_id"]):
+        doc_id, text = doc["document_id"], doc["text"]
+        tokenized = tokenize_document(tokenizer, doc_id, text)
+        windows = encode_windows(tokenizer, tokenized, max_length=max_length, stride=stride)
+        # Run inference on all windows, including documents/windows with
+        # zero known positives. No labels, targets or test-selected thresholds.
+        spans, invalid = infer_document_spans(
+            tokenized, text, windows, vocabulary, predict_window,
+        )
+        predictions.update(spans)
+        totals.update({"documents_evaluated": 1, "windows_evaluated": len(windows),
+                       "subtokens_evaluated": len(tokenized.input_ids),
+                       "invalid_predicted_span_geometry": invalid})
+
+        positives = annotation_by_doc.get(doc_id, [])
+        _require(all(a["document_id"] == doc_id and a["task"] == "NER"
+                     and a["phase"] == "phase_2" for a in positives),
+                 "Mixed held-out annotation phase/document/task")
+        reference = {Span(doc_id, "NER", a["label"], a["start"], a["end"])
+                     for a in positives}
+        _require(len(reference) == len(positives), "Duplicate known positive geometry")
+        rows, counts = prepare_silver_doc(
+            tokenizer, doc, positives, overlap_by_doc.get(doc_id, set()),
+            vocabulary, max_length=max_length, stride=stride, pseudo_o_per_window=0,
+        )
+        projected = reference_from_projected_rows(tokenized, text, rows, vocabulary)
+        _require(projected <= reference and len(projected) == counts["positive_projected_spans"],
+                 "Projected holdout positive accounting mismatch")
+        known.update(reference)
+        representable.update(projected)
+        projection_counts.update(counts)
+    _require(totals["documents_evaluated"] == len(held_out_ids),
+             "Incomplete held-out inference")
+    metrics = positive_known_scores(
+        known, representable, predictions,
+        labels=[tag[2:] for tag in vocabulary if tag.startswith("U-")],
+    )
+    _require(len(known) == projection_counts["source_positive_spans"],
+             "Known holdout positive count mismatch")
+    return {
+        **dict(totals),
+        **metrics,
+        "positive_projection_counts": dict(sorted(projection_counts.items())),
+        "evaluation_scope": "phase_2_held_out_fold_only",
+        "match_policy": "exact_document_label_character_offsets",
+        "decoding": "document_global_constrained_bilou",
+        "all_held_out_windows_evaluated": True,
+        "threshold_selected_on_holdout": False,
+        "optimizer_updates_on_holdout": False,
+        "train_eval_document_ids_disjoint": True,
+        "split_leakage_absence_certified": False,
+        "scientific_benchmark": False,
+    }
+
+
 def train_fold_smoke(
     snapshot: Path, contract_path: Path, *, experiment: str, encoder: str,
     held_out_fold: int, max_train_windows: int = 8,
     pseudo_o_per_window: int = 0, acknowledge_weak_o: bool = False,
     allow_download: bool = False, device: str = "cpu",
     max_length: int = 512, stride: int = 128, learning_rate: float = 2e-5,
-    seed: int = 42,
+    seed: int = 42, evaluate_held_out: bool = False,
 ) -> dict:
-    """Run one real training epoch; no model persistence or held-out evaluation."""
+    """Run bounded real training; optionally evaluate the untouched fold in memory."""
+    _require(type(evaluate_held_out) is bool, "Invalid held-out evaluation option")
     _require((experiment == "NER01" and encoder == "bertimbau") or
              (experiment == "NER02" and encoder in ENCODERS and encoder != "bertimbau"),
              "Unregistered experiment/encoder combination")
@@ -217,9 +295,14 @@ def train_fold_smoke(
     for a in read_jsonl(snapshot / "annotations.jsonl"):
         if a["task"] == "NER" and a["phase"] == "phase_2":
             annotation_by_doc[a["document_id"]].append(a)
+    if evaluate_held_out:
+        expected = sum(len(annotation_by_doc[doc_id]) for doc_id in train_ids | held_out_ids)
+        _require(expected == contract["ner_positive_spans"],
+                 "Phase-2 known positive inventory does not match contract")
     overlap_by_doc = defaultdict(set)
+    overlap_scope = train_ids | held_out_ids if evaluate_held_out else train_ids
     for pair in preflight["overlap_rows"]:
-        if pair["task"] == "NER" and pair["document_id"] in train_ids:
+        if pair["task"] == "NER" and pair["document_id"] in overlap_scope:
             overlap_by_doc[pair["document_id"]].update((
                 pair["left_region_id"], pair["right_region_id"]
             ))
@@ -271,9 +354,29 @@ def train_fold_smoke(
         output.loss.backward()
         optimizer.step()
         losses.append(float(output.loss.detach().cpu().item()))
+    evaluation = None
+    if evaluate_held_out:
+        model.eval()
+
+        def predict_window(window):
+            output = model(
+                input_ids=torch.tensor([window.input_ids], device=device),
+                attention_mask=torch.tensor([window.attention_mask], device=device),
+            )
+            return output.logits[0].detach().cpu().tolist()
+
+        with torch.no_grad():
+            evaluation = evaluate_positive_holdout(
+                tokenizer, docs, train_ids, held_out_ids, annotation_by_doc, overlap_by_doc,
+                vocab, predict_window, max_length=max_length, stride=stride,
+            )
+        _require(evaluation["known_positive_spans"] + totals["source_positive_spans"] == expected,
+                 "Train/holdout known positive accounting mismatch")
     return {
-        "schema_version": "phase2_ner_a_silver_train_smoke.v1",
-        "kind": "real_hf_weak_supervision_train_smoke_no_evaluation",
+        "schema_version": ("phase2_ner_a_silver_train_eval_smoke.v1" if evaluate_held_out
+                           else "phase2_ner_a_silver_train_smoke.v1"),
+        "kind": ("real_hf_positive_known_holdout_smoke" if evaluate_held_out
+                 else "real_hf_weak_supervision_train_smoke_no_evaluation"),
         "experiment": experiment, "encoder": encoder,
         "phase": "phase_2", "held_out_fold": held_out_fold,
         "train_document_count": len(train_ids),
@@ -287,12 +390,19 @@ def train_fold_smoke(
         "source_overlap_spans_not_used_as_flat_targets": True,
         "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
         "counts": dict(sorted(totals.items())),
-        "held_out_evaluation_performed": False, "f1": None,
+        "held_out_evaluation_performed": evaluate_held_out,
+        **({"held_out_evaluation": evaluation, "precision": None,
+            "seed": seed, "max_length": max_length, "stride": stride,
+            "learning_rate": learning_rate, "device": device} if evaluate_held_out else {}),
+        "f1": None,
         "model_checkpoint_saved": False, "gold_approved": False,
         "training_ready": False,
         "interpretation": (
-            "Real private Phase-2 optimizer smoke only. No evaluation or scientific "
-            "benchmark. Provisional process linkage may leak; weak O is not certified."
+            ("Real private Phase-2 optimizer and positive-known holdout smoke; "
+             "observed recall is not population recall, precision, F1 or a benchmark. "
+             if evaluate_held_out else
+             "Real private Phase-2 optimizer smoke only. No evaluation or scientific benchmark. ")
+            + "Provisional process linkage may leak; weak O is not certified."
         ),
     }
 
@@ -308,6 +418,8 @@ def main() -> None:
     parser.add_argument("--max-train-windows", type=int, default=8)
     parser.add_argument("--pseudo-o-per-window", type=int, default=0)
     parser.add_argument("--acknowledge-weak-o", action="store_true")
+    parser.add_argument("--evaluate-held-out", action="store_true",
+                        help="Evaluate all held-out windows after training; positive-known recall only")
     parser.add_argument("--allow-download", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -323,6 +435,7 @@ def main() -> None:
         pseudo_o_per_window=args.pseudo_o_per_window,
         acknowledge_weak_o=args.acknowledge_weak_o,
         allow_download=args.allow_download, device=args.device,
+        evaluate_held_out=args.evaluate_held_out,
     )
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
@@ -332,10 +445,17 @@ def main() -> None:
         "held_out_fold": report["held_out_fold"],
         "train_steps": report["train_steps"],
         "mean_train_loss": report["mean_train_loss"],
-        "held_out_evaluation_performed": False,
+        "held_out_evaluation_performed": report["held_out_evaluation_performed"],
+        **({key: report["held_out_evaluation"][key] for key in (
+            "documents_evaluated", "known_positive_spans", "exact_known_matches",
+            "observed_exact_recall", "representable_known_positive_spans",
+            "exact_representable_matches", "observed_exact_recall_representable",
+            "predicted_unique_spans", "unadjudicated_predictions",
+        )} if args.evaluate_held_out else {}),
         "training_ready": False, "output": str(target),
     }, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
     main()
+
