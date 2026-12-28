@@ -37,7 +37,7 @@ def _read_jsonl(path: Path) -> list[dict]:
 def _refresh_manifest(source: Path, *, windows_paths: bool = False) -> None:
     manifest = json.loads((source / "dataset_manifest.json").read_text(encoding="utf-8"))
     manifest["output_sha256"] = {
-        p.relative_to(source).as_posix().replace("/", "\\\\") if windows_paths
+        p.relative_to(source).as_posix().replace("/", "\\") if windows_paths
         else p.relative_to(source).as_posix(): _sha(p)
         for p in sorted(source.rglob("*"))
         if p.is_file() and p.name != "dataset_manifest.json"
