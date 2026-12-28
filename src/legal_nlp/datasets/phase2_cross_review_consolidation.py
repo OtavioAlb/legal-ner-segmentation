@@ -11,6 +11,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .effective_taxonomy import effective_labels
+
 def read_csv(p):
     with p.open(encoding="utf-8-sig", newline="") as f:
         return list(csv.DictReader(f))
@@ -92,9 +94,7 @@ def consolidate(inputs, out, taxonomy, project_files):
     require(len(cases)==len(payload["cases"]), "IDs de casos duplicados no manifesto")
     require(all(not any(ord(c)>65535 for c in text) for text in docs.values()),"Offsets UTF-16 precisam de conversão explícita")
     label_list = json.loads(taxonomy.read_text(encoding="utf-8"))["labels"]
-    labels = set(label_list)
-    require(len(labels) == len(label_list) and all(l.startswith(("ENT_", "SEG_")) for l in labels),
-            "Invalid canonical taxonomy")
+    labels = set(effective_labels(label_list))
     originals, evaluated, owners, choices = load_raw_projects(project_files, payload)
     status = read_csv(inputs/"regioes_originais_status.csv")
     new = read_csv(inputs/"regioes_novas_etapa3.csv")
