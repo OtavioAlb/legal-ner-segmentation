@@ -234,8 +234,12 @@ def main() -> None:
     args = parser.parse_args()
     output = args.output.resolve()
     allowed = Path("data/processed").resolve()
+    source = args.snapshot.resolve()
+    _require(source.is_relative_to(allowed),
+             "Snapshot must be a local corpus under data/processed")
     _require(output.suffix == ".json" and output.is_relative_to(allowed)
-             and not output.is_relative_to(args.snapshot.resolve())
+             and not output.is_relative_to(source)
+             and not source.is_relative_to(output)
              and output.parent.is_dir(), "Output must be a separate local JSON under data/processed")
     result = audit_ner03_phase_provenance(args.snapshot)
     with output.open("x", encoding="utf-8") as stream:
