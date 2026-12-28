@@ -141,16 +141,19 @@ def test_rejects_unsupported_harmonization():
         )
 
 
-def test_rejects_mixed_legacy_source_provenance():
+def test_mixed_legacy_source_provenance_is_preserved_and_counted():
     rows, pairs = _dataset()
-    wrong = copy.deepcopy(rows)
-    converted = next(r for r in wrong if r["phase"] == "phase_1"
+    mixed = copy.deepcopy(rows)
+    converted = next(r for r in mixed if r["phase"] == "phase_1"
                      and r["label"] == "ENT_DECISAO_VOTO_VENCEDOR")
     converted["provenance"]["sources"].append({
         "source_label": "ENT_SYNTHETIC",
         "provenance": [],
     })
-    with pytest.raises(ValueError, match="Mixed legacy"):
-        summarize_ner03_phase_provenance(
-            wrong, pairs, source_manifest_sha256="a" * 64
-        )
+    result = summarize_ner03_phase_provenance(
+        mixed, pairs, source_manifest_sha256="a" * 64
+    )
+    assert result["mixed_legacy_and_ordinary_sources_by_phase"] == {"phase_1": 1}
+    assert result["ner_positive_spans"] == 3174
+    assert result["overlap_pairs"] == 1518
+    assert result["spans_deleted"] == 0
