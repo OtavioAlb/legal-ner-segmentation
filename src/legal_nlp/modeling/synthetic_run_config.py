@@ -1,4 +1,4 @@
-"""Strict YAML configuration for synthetic-only NER01/SEG01 execution.
+"""Strict YAML configuration for synthetic-only NER01/NER02/SEG01 execution.
 
 Do not allow corpus paths, split configuration, arbitrary plugins, or remote
 tracking endpoints. The only data source remains compiled synthetic fixtures.
@@ -55,8 +55,8 @@ def validate_synthetic_config(
     )
     if root["schema_version"] != "synthetic_run.v1":
         raise SyntheticConfigError("Unexpected synthetic configuration schema")
-    if root["experiment"] not in ("NER01", "SEG01"):
-        raise SyntheticConfigError("Only NER01 and SEG01 synthetic experiments are allowed")
+    if root["experiment"] not in ("NER01", "NER02", "SEG01"):
+        raise SyntheticConfigError("Only NER01, NER02 and SEG01 synthetic experiments are allowed")
     if (type(root["encoder"]) is not str
             or not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", root["encoder"])):
         raise SyntheticConfigError("Invalid encoder key")
