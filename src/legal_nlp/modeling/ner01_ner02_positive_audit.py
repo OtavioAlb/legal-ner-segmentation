@@ -79,6 +79,8 @@ def analyze_positive_geometry(
                 counters_item["not_isolated_exact_within_window"] += 1
     _require(observed == set(bounds_by_region),
              "Geometry contains unknown NER region")
+    _require(involved.issubset(observed),
+             "Overlap references unknown positive NER region")
     _require(overall["positive_spans"] == sum(c["positive_spans"] for c in by_phase.values()),
              "Phase totals differ")
     _require(overall["positive_spans_in_overlap"]
