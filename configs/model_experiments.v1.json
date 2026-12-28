@@ -74,6 +74,48 @@
       "depends_on": [
         "NER01",
         "NER02"
+      ],
+      "variants": [
+        {
+          "id": "NER03-A",
+          "architecture": "efficient_global_pointer",
+          "encoder_policy": "top_two_ner_screening",
+          "task": "NER",
+          "mode": "supervised_span_scoring",
+          "overlap_policy": "all_geometries",
+          "supervision_policy": "verified_positives_and_certified_negatives_only",
+          "implementation_status": "design_only"
+        },
+        {
+          "id": "NER03-B",
+          "architecture": "biaffine_span_classifier",
+          "encoder_policy": "top_two_ner_screening",
+          "task": "NER",
+          "mode": "supervised_span_scoring",
+          "overlap_policy": "all_geometries",
+          "supervision_policy": "verified_positives_and_certified_negatives_only",
+          "implementation_status": "design_only"
+        },
+        {
+          "id": "NER03-C1",
+          "architecture": "gliner",
+          "encoder_policy": "own_pretrained_checkpoint",
+          "task": "NER",
+          "mode": "zero_shot_few_shot_evaluation",
+          "overlap_policy": "requires_model_decoder_probe",
+          "supervision_policy": "evaluation_only_on_certified_coverage",
+          "implementation_status": "design_only"
+        },
+        {
+          "id": "NER03-C2",
+          "architecture": "gliner",
+          "encoder_policy": "own_pretrained_checkpoint",
+          "task": "NER",
+          "mode": "controlled_fine_tuning",
+          "overlap_policy": "requires_model_decoder_probe",
+          "supervision_policy": "verified_positives_and_certified_negatives_only",
+          "implementation_status": "design_only"
+        }
       ]
     },
     {
@@ -118,5 +160,17 @@
     "keep_diagnostic_training_ready_false": true,
     "never_prune_overlaps_silently": true,
     "do_not_select_splits_until_process_grouping": true
+  },
+  "ner03_design_notes": {
+    "phase_2_positive_policy": "retain_all_adjudicated_and_strict_agreement_spans_including_overlaps",
+    "phase_1_policy": "retain_provisional_positives_with_uncertainty_provenance",
+    "same_interval_multilabel": "must_be_supported_or_flagged_not_silently_collapsed",
+    "negative_policy": "unknown_not_negative",
+    "label_count_ner": 54,
+    "source_spans_ner": 3174,
+    "gliner_decoder_overlap_support": "unknown_pending_checkpoint_specific_probe",
+    "fair_comparison": "shared_verified_process_grouped_splits_and_per_class_exact_span_metrics_on_certified_coverage",
+    "architectural_screening_before_training": true,
+    "training_ready": false
   }
 }
