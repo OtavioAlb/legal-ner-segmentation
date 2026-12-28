@@ -78,3 +78,38 @@ publicado no GitHub.
 A CLI falha de maneira explícita se a versão de corpus, hashes, geometria,
 labels ou demais invariantes não forem compatíveis. Não publique os arquivos
 privados em branches, issues ou artefatos públicos de CI.
+
+## Diagnóstico incremental após a primeira execução real
+
+A execução inicial do corpus `provisional_2026_12_28` confirmou 60 decisões,
+4.394 spans, 2.427 spans envolvidos em interseções na mesma tarefa, 3.519
+pares de interseção e 82 pares documento/tarefa afetados. Todos os 60
+documentos estavam sem `process_id` explícito.
+
+A partir desse resultado, o preflight agrega também as interseções por
+tarefa e relação (`nested`, `partial_overlap` e
+`same_interval_different_label`). Relações aninhadas podem ser válidas na
+anotação, mas são incompatíveis com uma única sequência BILOU plana se
+ocorrerem **dentro da mesma tarefa**. Esses valores são diagnósticos, não
+quantidades de erros de revisão.
+
+Na identificação processual, além do campo `process_id` explícito,
+o módulo procura **apenas candidatos** no formato CNJ no próprio texto
+local. Um único candidato nos primeiros 2.500 caracteres é classificado
+como `header_unique_candidate_unverified`; múltiplos candidatos no
+cabeçalho ficam ambíguos, e ocorrências somente no corpo não são
+promovidas a processo principal. A expressão regular não verifica os
+dígitos de controle do CNJ. Nenhum grupo de processo é aprovado
+automaticamente.
+
+Como o diretório anterior de saída é imutável, gerar uma nova versão:
+
+```powershell
+python -m legal_nlp.modeling.provisional_preflight `
+  --snapshot "data/processed/provisional_2026_12_28" `
+  --output "data/processed/modeling_preflight_2026_12_28_v2"
+```
+
+O campo `same_task_overlap_pairs_by_task_relation` no JSON permite
+verificar quanto da sobreposição pertence a NER ou SEG antes de
+escolher arquitetura e estratégia de supervisão parcial.
