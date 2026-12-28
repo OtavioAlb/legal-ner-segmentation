@@ -223,6 +223,12 @@ def test_detects_same_task_overlaps_without_deleting_spans(tmp_path):
     result = assess_provisional_corpus(source)
     assert result["report"]["same_task_overlap_pairs"] == 1
     assert result["report"]["spans_affected_by_overlap"] == 2
+    assert result["report"]["same_task_overlap_pairs_by_task_relation"] == [
+        {"task": "NER", "relation": "same_interval_different_label", "pairs": 1}
+    ]
+    assert result["report"]["spans_affected_by_overlap_by_task"] == {
+        "NER": 2, "SEG": 0,
+    }
     assert result["overlap_rows"][0]["relation"] == "same_interval_different_label"
     assert result["report"]["annotation_count"] == 4394
     doc_id = first["document_id"]
@@ -260,3 +266,82 @@ def test_no_false_safe_output_outside_processed(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ProvisionalPreflightError, match="separate ignored"):
         write_provisional_preflight(source, tmp_path / "public")
+
+
+def test_provisional_cnj_header_candidates_are_never_group_approved(tmp_path):
+    source = synthetic_snapshot(tmp_path)
+    path = source / "documents.jsonl"
+    docs = _read_jsonl(path)
+    # String belongs to synthetic fixture only; may appear in a case citation.
+    case = "1234567-89.2026.8.26.0100"
+    docs[2]["text"] = case + " illustrative synthetic title " + docs[2]["text"]
+    docs[2]["text_sha256"] = hashlib.sha256(
+        docs[2]["text"].encode("utf-8")
+    ).hexdigest()
+    _jsonl(path, docs)
+    # Existing spans are shifted by the injected prefix and must remain exact.
+    span_path = source / "annotations.jsonl"
+    anns = _read_jsonl(span_path)
+    delta = len(case + " illustrative synthetic title ")
+    for a in anns:
+        if a["document_id"] == docs[2]["document_id"]:
+            a["start"] += delta
+            a["end"] += delta
+    _jsonl(span_path, anns)
+    _refresh_manifest(source)
+    result = assess_provisional_corpus(source)
+    candidate = next(r for r in result["process_rows"]
+                     if r["document_id"] == docs[2]["document_id"])
+    assert candidate["linkage_status"] == "header_unique_candidate_unverified"
+    assert candidate["process_id_candidate"] == case
+    assert candidate["group_approved"] == "false"
+    assert candidate["document_candidate_count"] == 1
+    assert result["report"]["approved_process_groups_constructed"] == 0
+
+
+def test_multiple_cnj_in_header_does_not_guess_primary_case(tmp_path):
+    source = synthetic_snapshot(tmp_path)
+    path = source / "documents.jsonl"
+    docs = _read_jsonl(path)
+    prefix = ("1111111-22.2026.8.26.0100 "
+              "2222222-33.2026.8.26.0100 synthetic header ")
+    docs[2]["text"] = prefix + docs[2]["text"]
+    docs[2]["text_sha256"] = hashlib.sha256(
+        docs[2]["text"].encode("utf-8")
+    ).hexdigest()
+    _jsonl(path, docs)
+    span_path = source / "annotations.jsonl"
+    anns = _read_jsonl(span_path)
+    for a in anns:
+        if a["document_id"] == docs[2]["document_id"]:
+            a["start"] += len(prefix)
+            a["end"] += len(prefix)
+    _jsonl(span_path, anns)
+    _refresh_manifest(source)
+    result = assess_provisional_corpus(source)
+    candidate = next(r for r in result["process_rows"]
+                     if r["document_id"] == docs[2]["document_id"])
+    assert candidate["linkage_status"] == "header_multiple_candidates"
+    assert candidate["process_id_candidate"] == ""
+    assert candidate["header_candidate_count"] == 2
+
+
+def test_nested_overlap_classification_is_orientation_independent(tmp_path):
+    source = synthetic_snapshot(tmp_path)
+    path = source / "annotations.jsonl"
+    anns = _read_jsonl(path)
+    first, second = anns[0], anns[1]
+    # First is shorter; the second is wider. Both in NER task.
+    second["start"] = first["start"]
+    second["end"] = first["end"] + 2
+    text = next(d["text"] for d in _read_jsonl(source / "documents.jsonl")
+                if d["document_id"] == first["document_id"])
+    second["text"] = text[second["start"]:second["end"]]
+    _jsonl(path, anns)
+    _refresh_manifest(source)
+    result = assess_provisional_corpus(source)
+    row = next(r for r in result["overlap_rows"]
+               if {r["left_region_id"], r["right_region_id"]}
+               == {first["region_id"], second["region_id"]})
+    assert row["relation"] == "nested"
+    assert result["report"]["same_task_overlap_pairs_by_task_relation"]
