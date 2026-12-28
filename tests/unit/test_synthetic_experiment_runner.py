@@ -195,3 +195,21 @@ def test_no_tracking_mode_never_attempts_mlflow_import(monkeypatch):
     cfg = validate_synthetic_config(config_dict())
     monkeypatch.setitem(sys.modules, "mlflow", None)
     assert initialize_synthetic_mlflow(cfg) is None
+
+
+def test_ner02_synthetic_yaml_accepts_registered_experiment():
+    raw = config_dict()
+    raw["experiment"] = "NER02"
+    raw["encoder"] = "robertalexpt"
+    cfg = validate_synthetic_config(raw)
+    assert cfg.experiment == "NER02"
+    assert cfg.encoder == "robertalexpt"
+    assert cfg.mode == "validate"
+
+
+def test_ner02_rejects_real_corpus_mode():
+    raw = config_dict()
+    raw["experiment"] = "NER02"
+    raw["mode"] = "train-real"
+    with pytest.raises(SyntheticConfigError):
+        validate_synthetic_config(raw)
