@@ -35,10 +35,14 @@ def synthetic_inventory():
             "region_id": f"r{i}", "label": f"ENT_SYNTH_{i % 54}",
         })
     pairs = []
-    # 45 vertices in 31 edges: 14 shared edges + 17 disjoint.
+    # 45 vertices in 31 edges: 14 chain edges, 15 disjoint, 2 reused.
     for i in range(31):
-        left = i if i < 14 else 14 + 2*(i-14)
-        right = i+1 if i < 14 else left+1
+        if i < 14:
+            left, right = i, i + 1
+        elif i < 29:
+            left, right = 15 + 2*(i-14), 16 + 2*(i-14)
+        else:
+            left, right = (0, 2) if i == 29 else (3, 5)
         # A/B checks only count unique ids per doc, not global IDs.
         pairs.append({
             "task": "NER", "document_id": phase2_ids[0],
