@@ -19,6 +19,7 @@ from ..io.jsonl import read_jsonl
 
 TASKS = {"NER": "ENT_", "SEG": "SEG_"}
 CNJ_RE = re.compile(r"^\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}$")
+CNJ_IN_TEXT_RE = re.compile(r"(?<!\d)\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}(?!\d)")
 EXPECTED_KIND = "provisional_positive_inventory"
 
 
@@ -77,14 +78,28 @@ def _verified_inventory_files(source: Path, manifest: dict) -> dict[str, str]:
     return expected
 
 
-def _process_evidence(doc: dict) -> tuple[str, str | None]:
-    """Explicit CNJ-like process ID is a candidate, NEVER a verified group."""
+def _process_evidence(doc: dict) -> tuple[str, str | None, int, int]:
+    """Return conservative candidate evidence; no group is verified or frozen.
+
+    Examine the document heading before body-wide citations. A unique CNJ-like
+    string in the heading is only a candidate, not an approved case identity.
+    """
+    text = doc["text"]
+    all_candidates = set(CNJ_IN_TEXT_RE.findall(text))
+    heading_candidates = set(CNJ_IN_TEXT_RE.findall(text[:2500]))
     raw = doc.get("process_id")
-    if raw is None or raw == "":
-        return "missing", None
-    if not isinstance(raw, str) or not CNJ_RE.fullmatch(raw.strip()):
-        return "invalid_format", None
-    return "candidate_unverified", raw.strip()
+    if raw is not None and raw != "":
+        if not isinstance(raw, str) or not CNJ_RE.fullmatch(raw.strip()):
+            return "invalid_format", None, len(heading_candidates), len(all_candidates)
+        return "candidate_unverified", raw.strip(), len(heading_candidates), len(all_candidates)
+    if len(heading_candidates) == 1:
+        return ("header_unique_candidate_unverified", next(iter(heading_candidates)),
+                len(heading_candidates), len(all_candidates))
+    if len(heading_candidates) > 1:
+        return "header_multiple_candidates", None, len(heading_candidates), len(all_candidates)
+    if all_candidates:
+        return "body_only_candidates", None, 0, len(all_candidates)
+    return "missing", None, 0, 0
 
 
 def assess_provisional_corpus(source: str | Path) -> dict:
@@ -146,7 +161,7 @@ def assess_provisional_corpus(source: str | Path) -> dict:
             content.encode("utf-8")).hexdigest(), "Document SHA-256 mismatch")
         docs[doc_id] = d
         doc_phase[phase] += 1
-        status, process = _process_evidence(d)
+        status, process, header_count, total_count = _process_evidence(d)
         process_status[status] += 1
         if process is not None:
             process_candidates[process].append(doc_id)
@@ -155,6 +170,8 @@ def assess_provisional_corpus(source: str | Path) -> dict:
             "idacordao": d.get("idacordao") or "",
             "process_id_candidate": process or "",
             "linkage_status": status,
+            "header_candidate_count": header_count,
+            "document_candidate_count": total_count,
             "group_approved": "false",
         })
     _check(doc_phase == {"phase_1": 25, "phase_2": 35},
@@ -221,8 +238,10 @@ def assess_provisional_corpus(source: str | Path) -> dict:
                 affected_regions.add((doc_id, right["region_id"]))
                 if left["start"] == right["start"] and left["end"] == right["end"]:
                     relation = "same_interval_different_label"
-                elif (left["start"] <= right["start"]
-                      and left["end"] >= right["end"]):
+                elif ((left["start"] <= right["start"]
+                       and left["end"] >= right["end"])
+                      or (right["start"] <= left["start"]
+                          and right["end"] >= left["end"])):
                     relation = "nested"
                 else:
                     relation = "partial_overlap"
@@ -274,6 +293,13 @@ def assess_provisional_corpus(source: str | Path) -> dict:
         key: sorted(values) for key, values in sorted(process_candidates.items())
         if len(values) > 1
     }
+    overlap_relation_counts = Counter((row["task"], row["relation"]) for row in conflicts)
+    overlap_impacted_by_task = {
+        task: sum((doc_id, span["region_id"]) in affected_regions
+                  for (doc_id, t), spans in spans_by_task.items()
+                  if t == task for span in spans)
+        for task in TASKS
+    }
     report = {
         "schema_version": "provisional_modeling_preflight.v1",
         "kind": "read_only_positive_inventory_preflight",
@@ -293,8 +319,16 @@ def assess_provisional_corpus(source: str | Path) -> dict:
             len(x) for x in process_groups.values()
         ),
         "same_task_overlap_pairs": len(conflicts),
+        "same_task_overlap_pairs_by_task_relation": [
+            {"task": task, "relation": relation, "pairs": count}
+            for (task, relation), count in sorted(overlap_relation_counts.items())
+        ],
         "same_task_overlap_document_tasks": len(affected),
+        "same_task_overlap_document_tasks_by_task": {
+            task: sum(t == task for (_, t) in affected) for task in TASKS
+        },
         "spans_affected_by_overlap": len(affected_regions),
+        "spans_affected_by_overlap_by_task": overlap_impacted_by_task,
         "potential_primary_evaluation_labels_by_task": {
             task: sum(row["task"] == task and row["document_support"] >= 10
                       for row in label_rows) for task in TASKS
