@@ -40,8 +40,8 @@ def _sources(row: dict[str, Any]) -> list[dict[str, Any]]:
 def _attributes(row: dict[str, Any]) -> dict[str, Any]:
     sources = _sources(row)
     converted = [s for s in sources if s.get("source_label") in LEGACY_VOTE]
-    _require(len(converted) in (0, len(sources)),
-             "Mixed legacy and ordinary sources for one canonical span")
+    # A canonical span can merge legacy and ordinary original sources.
+    # Preserve all lineage; flag this provenance condition instead of failing.
     original_ids = set()
     annotator_ids = set()
     selection = Counter()
@@ -63,6 +63,7 @@ def _attributes(row: dict[str, Any]) -> dict[str, Any]:
                     selection[state] += 1
     return {
         "converted": bool(converted),
+        "mixed_source_origins": 0 < len(converted) < len(sources),
         "source_records": len(sources),
         "original_ids": original_ids,
         "annotator_ids": annotator_ids,
@@ -81,6 +82,7 @@ def summarize_ner03_phase_provenance(
     indexed = {}
     span_by_phase = Counter()
     harmonized = Counter()
+    mixed_source_spans = Counter()
     for row in annotations:
         if row["task"] != "NER":
             continue
@@ -93,6 +95,8 @@ def summarize_ner03_phase_provenance(
         if info["converted"]:
             _require(row["phase"] == "phase_1", "Only Phase 1 can be harmonized")
             harmonized[row["label"]] += 1
+        if info["mixed_source_origins"]:
+            mixed_source_spans[row["phase"]] += 1
 
     _require(sum(span_by_phase.values()) == 3174
              and span_by_phase == {"phase_1": 2036, "phase_2": 1138},
@@ -180,6 +184,7 @@ def summarize_ner03_phase_provenance(
         "ner_positive_spans": sum(span_by_phase.values()),
         "ner_spans_by_phase": dict(sorted(span_by_phase.items())),
         "legacy_vote_conversions": dict(sorted(harmonized.items())),
+        "mixed_legacy_and_ordinary_sources_by_phase": dict(sorted(mixed_source_spans.items())),
         "overlap_pairs": len(seen_pairs),
         "overlap_pairs_by_phase_relation": [
             {"phase": phase, "relation": relation, "pairs": n}
