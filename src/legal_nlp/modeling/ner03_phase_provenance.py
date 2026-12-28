@@ -203,6 +203,45 @@ def summarize_ner03_phase_provenance(
             dict(sorted(original_selection.items())),
         "highest_overlaps_involving_single_region": most_connected[0] if most_connected else 0,
         "top_30_label_pairs": top,
+        "experimental_views": [
+            {
+                "id": "NER03-ALL", "included_phases": ["phase_1", "phase_2"],
+                "positive_spans": sum(span_by_phase.values()),
+                "overlap_pairs": len(seen_pairs),
+                "legacy_vote_spans_included": sum(harmonized.values()),
+                "sampling_policy": "all_canonical_positives",
+                "execution_allowed": False,
+            },
+            {
+                "id": "NER03-F1", "included_phases": ["phase_1"],
+                "positive_spans": span_by_phase["phase_1"],
+                "overlap_pairs": sum(n for (phase, _), n in
+                                      relation_by_phase.items() if phase == "phase_1"),
+                "legacy_vote_spans_included": sum(harmonized.values()),
+                "sampling_policy": "phase_1_positive_only",
+                "execution_allowed": False,
+            },
+            {
+                "id": "NER03-F2", "included_phases": ["phase_2"],
+                "positive_spans": span_by_phase["phase_2"],
+                "overlap_pairs": sum(n for (phase, _), n in
+                                      relation_by_phase.items() if phase == "phase_2"),
+                "legacy_vote_spans_included": 0,
+                "sampling_policy": "phase_2_positive_only",
+                "execution_allowed": False,
+            },
+            {
+                "id": "NER03-NO-LEGACY-VOTE",
+                "included_phases": ["phase_1", "phase_2"],
+                "positive_spans": sum(span_by_phase.values()) - sum(harmonized.values()),
+                "overlap_pairs": sum(n for (phase, category), n in
+                                     category_by_phase.items()
+                                     if category == "neither_converted"),
+                "legacy_vote_spans_included": 0,
+                "sampling_policy": "ablation_only_no_relabeling_or_negative_generation",
+                "execution_allowed": False,
+            },
+        ],
         "semantic_equivalence_certified": False,
         "annotation_error_inferred": False,
         "spans_deleted": 0,
