@@ -12,7 +12,7 @@ from legal_nlp.modeling.synthetic_baseline import (
 
 
 @pytest.mark.parametrize("experiment,task", [
-    ("NER01", "NER"), ("SEG01", "SEG"),
+    ("NER01", "NER"), ("NER02", "NER"), ("SEG01", "SEG"),
 ])
 def test_offline_end_to_end_roundtrip(experiment, task):
     result = validate_offline(experiment, max_length=24, stride=5)
@@ -107,3 +107,29 @@ def test_validators_do_not_read_local_corpus_or_invent_benchmark_f1():
     assert r["oracle_geometry_scores"]["micro"]["f1"] == 1
     assert "benchmark" not in json.dumps(r)
     assert "corpus" not in json.dumps(r)
+
+
+def test_ner02_reuses_identical_ner01_synthetic_examples():
+    assert synthetic_fixtures("NER02") == synthetic_fixtures("NER01")
+    assert validate_offline("NER02")["actual_training_performed"] is False
+
+
+@pytest.mark.parametrize("encoder", [
+    "robertalexpt", "norberto", "xlm_roberta", "moberto",
+])
+def test_ner02_registered_encoder_synthetic_only(tmp_path, encoder):
+    registry = {
+        "status": "design_only", "training_ready": False,
+        "experiments": [{"id": "NER02", "family": "token_BILOU",
+                         "encoder_keys": ["robertalexpt", "norberto",
+                                          "xlm_roberta", "moberto"]}],
+        "encoder_benchmark": {"encoders": [
+            {"key": key, "checkpoint": "synthetic/" + key}
+            for key in ["robertalexpt", "norberto", "xlm_roberta", "moberto"]
+        ]},
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    assert _registered_checkpoint(path, "NER02", encoder) == "synthetic/" + encoder
+    with pytest.raises(ValueError, match="not registered"):
+        _registered_checkpoint(path, "NER02", "bertimbau")
