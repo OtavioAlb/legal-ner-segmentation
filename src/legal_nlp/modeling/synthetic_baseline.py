@@ -1,4 +1,4 @@
-"""NER01 / SEG01 synthetic-only BILOU pipeline and optional HF training smoke.
+"""NER01 / NER02 / SEG01 synthetic-only BILOU pipeline and optional HF training smoke.
 
 By construction, this CLI has NO dataset path, real-corpus reader, or gold
 override. All samples are hardcoded synthetic text. It is never an authorized
@@ -22,7 +22,7 @@ from .bilou_inference import constrained_bilou_decode
 from .span_metrics import exact_span_scores
 from .token_alignment import Span
 
-SUPPORTED = {"NER01": "NER", "SEG01": "SEG"}
+SUPPORTED = {"NER01": "NER", "NER02": "NER", "SEG01": "SEG"}
 SYNTHETIC_DOC_PREFIX = "synthetic_"
 
 
@@ -70,7 +70,7 @@ def _example(identifier: str, task: str, text: str, regions: list[tuple[str, str
 
 def synthetic_fixtures(experiment: str) -> tuple[tuple[SyntheticExample, ...], tuple[SyntheticExample, ...]]:
     """Fully specified synthetic train/eval, with different document identities."""
-    if experiment == "NER01":
+    if experiment in ("NER01", "NER02"):
         train = (
             _example("synthetic_train_ner_1", "NER",
                      "O Código Civil disciplina obrigações.",
@@ -102,7 +102,7 @@ def synthetic_fixtures(experiment: str) -> tuple[tuple[SyntheticExample, ...], t
                       ("SEG_RELATORIO", "Relatório criado para teste.")]),
         )
     else:
-        raise ValueError("Only NER01 and SEG01 are supported by this synthetic CLI")
+        raise ValueError("Only NER01, NER02 and SEG01 are supported by this synthetic CLI")
     if {r.document_id for r in train} & {r.document_id for r in evaluation}:
         raise ValueError("Synthetic train/evaluation identifiers overlap")
     return train, evaluation
