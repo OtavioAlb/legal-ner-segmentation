@@ -16,20 +16,26 @@ from pathlib import Path
 from time import perf_counter
 
 from ..io.jsonl import read_jsonl
-from .hf_tokenizer_adapter import encode_windows, load_fast_tokenizer, tokenize_document
+from .hf_tokenizer_adapter import (TokenizerAdapterError, encode_windows,
+                                   load_fast_tokenizer, tokenize_document)
 from .ner03_span_probe import _geometry
 from .phase2_ner_a_full_train import epoch_batches, local_mlflow
 from .phase2_ner_a_train import _require, fold_partition, label_vocabulary
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
+from .phase2_ner_experiment_support import silver_tracking_metrics
 from .progress import ProgressReporter
 from .provisional_preflight import assess_provisional_corpus
+
+
+class SpanTokenizerGeometryError(TokenizerAdapterError):
+    """Strict candidate ownership cannot represent this tokenizer geometry."""
 
 
 def candidate_ranges(text, offsets, window, previous_end, max_width):
     """Yield (local start, first eligible local end, last eligible local end).
 
     A complete span is owned by the earliest window containing both endpoints.
-    A nonwhitespace gap in source offsets cannot be crossed. BERTimbau's
+    A nonwhitespace gap in source offsets cannot be crossed. The tokenizer's
     nonoverlapping offsets are required, ensuring unique character geometry.
     """
     start, end = window.token_start, window.token_end
@@ -56,9 +62,10 @@ def document_geometry(tokenizer, doc, *, max_length, stride, max_width):
     text = doc["text"]
     tokenized = tokenize_document(tokenizer, doc["document_id"], text)
     offsets = tokenized.offsets
-    _require(all(text[a:b].strip() and (i == 0 or offsets[i - 1][1] <= a)
-                 for i, (a, b) in enumerate(offsets)),
-             "NER03 requires nonoverlapping non-whitespace BERTimbau token offsets")
+    if not all(text[a:b].strip() and (i == 0 or offsets[i - 1][1] <= a)
+               for i, (a, b) in enumerate(offsets)):
+        raise SpanTokenizerGeometryError(
+            "NER03 requires nonoverlapping non-whitespace token offsets")
     windows = encode_windows(tokenizer, tokenized, max_length=max_length, stride=stride)
     ranges = []
     previous_end = 0
@@ -353,8 +360,9 @@ def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
 def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=512,
         weak_per_window=16, weak_weight=.25, acknowledge_weak=False, threshold=.5,
         seed=42, learning_rate=2e-5, device="cpu", allow_download=False,
-        use_mlflow=False, progress_mode="auto"):
+        use_mlflow=False, progress_mode="auto", encoder_key="bertimbau"):
     started = perf_counter()
+    _require(encoder_key in ENCODERS, "Unregistered NER03 encoder")
     _require(1 <= epochs <= 50 and 1 <= batch_size <= 16 and 1 <= max_width <= 512
              and 1 <= weak_per_window <= 64 and 0 < weak_weight <= 1 and acknowledge_weak
              and 0 < threshold < 1 and 0 < learning_rate <= 1e-3 and seed >= 0
@@ -379,7 +387,7 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
     vocabulary = label_vocabulary(json.loads((snapshot / "effective_labels.json").read_text(
         encoding="utf-8"))["labels"])
     labels = [tag[2:] for tag in vocabulary if tag.startswith("U-")]
-    tokenizer = load_fast_tokenizer(ENCODERS["bertimbau"], allow_download=allow_download)
+    tokenizer = load_fast_tokenizer(ENCODERS[encoder_key], allow_download=allow_download)
     progress = ProgressReporter(progress_mode)
     geometry = {"max_length": 512, "stride": 128, "max_width": max_width}
     with progress.bar(total=len(train_ids), desc="Preparing train documents", unit="doc") as bar:
@@ -397,11 +405,11 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
     torch.manual_seed(seed)
     if device == "cuda":
         torch.cuda.manual_seed_all(seed)
-    encoder = AutoModel.from_pretrained(ENCODERS["bertimbau"], local_files_only=not allow_download)
+    encoder = AutoModel.from_pretrained(ENCODERS[encoder_key], local_files_only=not allow_download)
     model = build_model(torch, encoder, len(labels)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     params = {"experiment": "NER03", "architecture": "efficient_global_pointer_style_sparse_bce",
-              "encoder": "bertimbau", "phase": "phase_2", "held_out_fold": fold,
+              "encoder": encoder_key, "phase": "phase_2", "held_out_fold": fold,
               "epochs": epochs, "batch_size": batch_size, "seed": seed, "split_seed": 42,
               "max_length": 512, "stride": 128, "max_span_width": max_width,
               "weak_candidates_per_window": weak_per_window, "weak_negative_weight": weak_weight,
@@ -427,10 +435,7 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
                    "heldout_evaluation_seconds": evaluation_seconds,
                    "total_elapsed_seconds": perf_counter() - started}
         if tracker:
-            tracker["log_metrics"]({**timings, **{
-                "heldout_" + k: ev[k] for k in ("known_positive_spans", "exact_known_matches",
-                 "observed_exact_recall", "representation_coverage", "predicted_unique_spans",
-                 "unadjudicated_predictions") if ev[k] is not None}}, step=epochs)
+            tracker["log_metrics"]({**timings, **silver_tracking_metrics(ev)}, step=epochs)
         run_id = tracker["run_id"] if tracker else None
     return {"schema_version": "phase2_ner_b_globalpointer_silver.v1", **params, **coverage,
             "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
@@ -450,6 +455,7 @@ def main():
     parser.add_argument("--contract", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--held-out-fold", type=int, default=0)
+    parser.add_argument("--encoder", choices=tuple(ENCODERS), default="bertimbau")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--max-span-width", type=int, default=512)
@@ -477,7 +483,8 @@ def main():
                  acknowledge_weak=args.acknowledge_weak_negatives,
                  threshold=args.prediction_threshold, seed=args.seed,
                  learning_rate=args.learning_rate, device=args.device,
-                 allow_download=args.allow_download, use_mlflow=args.mlflow, progress_mode=args.progress)
+                 allow_download=args.allow_download, use_mlflow=args.mlflow, progress_mode=args.progress,
+                 encoder_key=args.encoder)
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
         stream.write("\n")
