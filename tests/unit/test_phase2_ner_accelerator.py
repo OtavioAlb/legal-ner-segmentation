@@ -1,7 +1,10 @@
 """Offline runtime selection, padding contracts and optional numerical parity."""
 import importlib.util
+import sys
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+
+from _mock_modules import patch_module_entries
 
 from legal_nlp.modeling.phase2_ner_accelerator import (
     Runtime, pad_indices, pad_token_batch, pad_window, select_runtime,
@@ -129,6 +132,30 @@ class StaticShapeTests(unittest.TestCase):
         self.assertEqual(sum(len(list(candidate_pairs(r))) for r in ranges), 136)
 
 
+class ModuleIsolationTests(unittest.TestCase):
+    def test_mock_restores_only_named_modules_even_on_exception(self):
+        existing = "_ner_test_existing"
+        missing = "_ner_test_absent"
+        loaded = "_ner_test_late_loaded"
+        self.assertTrue(all(name not in sys.modules for name in (existing, missing, loaded)))
+        original = ModuleType(existing)
+        late = ModuleType(loaded)
+        sys.modules[existing] = original
+        try:
+            with self.assertRaisesRegex(RuntimeError, "example"):
+                with patch_module_entries({existing: None, missing: ModuleType(missing)}):
+                    self.assertIsNone(sys.modules[existing])
+                    self.assertIn(missing, sys.modules)
+                    sys.modules[loaded] = late
+                    raise RuntimeError("example")
+            self.assertIs(sys.modules[existing], original)
+            self.assertNotIn(missing, sys.modules)
+            self.assertIs(sys.modules[loaded], late)
+        finally:
+            for name in (existing, missing, loaded):
+                sys.modules.pop(name, None)
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is optional")
 class TorchParityTests(unittest.TestCase):
     def test_sparse_padding_preserves_loss_and_gradients(self):
@@ -140,16 +167,28 @@ class TorchParityTests(unittest.TestCase):
 
         positive = [(0, 1, 2, 0), (0, 1, 2, 1), (1, 0, 1, 0)]
         for weak in ([], [(0, 2, 2)]):
-            base = torch.randn(2, 3, 3, len(LABELS))
+            base = torch.linspace(-1.5, 1.5, 2 * 3 * 3 * len(LABELS)).reshape(
+                2, 3, 3, len(LABELS))
             a, b = base.clone().requires_grad_(), base.clone().requires_grad_()
             loss, _, _ = span_loss(torch, Head(), a, positive, weak, weight=.25, device="cpu")
             padded, _, _ = padded_span_loss(
                 torch, Head(), b, positive, weak, weight=.25, device="cpu",
                 positive_capacity=8, weak_capacity=4)
-            torch.testing.assert_close(loss, padded)
+            # Dense arithmetic only: torch.testing.assert_close may import
+            # distributed DTensor even for CPU scalars on newer versions.
+            # Check dtype/shape and finite elementwise numerical equivalence.
+            self.assertEqual(loss.shape, padded.shape)
+            self.assertEqual(loss.dtype, padded.dtype)
+            self.assertTrue(torch.isfinite(loss).all().item())
+            self.assertTrue(torch.isfinite(padded).all().item())
+            self.assertTrue(torch.allclose(loss, padded, rtol=1e-6, atol=1e-7))
             loss.backward()
             padded.backward()
-            torch.testing.assert_close(a.grad, b.grad)
+            self.assertEqual(a.grad.shape, b.grad.shape)
+            self.assertEqual(a.grad.dtype, b.grad.dtype)
+            self.assertTrue(torch.isfinite(a.grad).all().item())
+            self.assertTrue(torch.isfinite(b.grad).all().item())
+            self.assertTrue(torch.allclose(a.grad, b.grad, rtol=1e-6, atol=1e-7))
 
 
 if __name__ == "__main__":
