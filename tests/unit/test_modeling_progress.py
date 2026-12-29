@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from _mock_modules import patch_module_entries
 
 from legal_nlp.modeling.phase2_ner_a_full_train import prepare_full_training
 from legal_nlp.modeling.phase2_ner_a_train import evaluate_positive_holdout, label_vocabulary
@@ -51,7 +50,7 @@ class FakeTqdm:
 class ProgressTests(unittest.TestCase):
     def test_off_and_auto_noninteractive_do_not_require_tqdm(self):
         stdout = StringIO()
-        with patch.dict(sys.modules, {"tqdm": None}), redirect_stdout(stdout):
+        with patch_module_entries({"tqdm": None}), redirect_stdout(stdout):
             for mode in ("off", "auto"):
                 reporter = ProgressReporter(mode, stream=StringIO())
                 self.assertFalse(reporter.enabled)
@@ -64,7 +63,7 @@ class ProgressTests(unittest.TestCase):
                          ["off", "auto"])
 
     def test_forced_missing_dependency_fails_explicitly(self):
-        with patch.dict(sys.modules, {"tqdm": None}):
+        with patch_module_entries({"tqdm": None}):
             with self.assertRaisesRegex(RuntimeError, "Install tqdm"):
                 ProgressReporter("on", stream=StringIO())
         with self.assertRaises(ValueError):
@@ -73,7 +72,7 @@ class ProgressTests(unittest.TestCase):
     def test_bars_use_stderr_and_events_stdout(self):
         FakeTqdm.instances.clear()
         stdout, stderr = StringIO(), StringIO()
-        with (patch.dict(sys.modules, {"tqdm": SimpleNamespace(tqdm=FakeTqdm)}),
+        with (patch_module_entries({"tqdm": SimpleNamespace(tqdm=FakeTqdm)}),
               redirect_stdout(stdout), redirect_stderr(stderr)):
             reporter = ProgressReporter("on")
             self.assertTrue(reporter.enabled)
