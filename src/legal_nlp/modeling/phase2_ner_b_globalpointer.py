@@ -23,6 +23,7 @@ from .phase2_ner_a_full_train import epoch_batches, local_mlflow
 from .phase2_ner_a_train import _require, fold_partition, label_vocabulary
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .phase2_ner_experiment_support import silver_tracking_metrics
+from .phase2_ner_accelerator import pad_indices, pad_window
 from .progress import ProgressReporter
 from .provisional_preflight import assess_provisional_corpus
 from .span_atomic_geometry import (AtomicCandidateRanges, analyze_offsets,
@@ -277,42 +278,83 @@ def span_loss(torch, model, features, positive, weak, *, weight, device):
     return (positive_loss + weight * negative_loss) / (1 + weight), positive_loss, negative_loss
 
 
+def padded_span_loss(torch, model, features, positive, weak, *, weight, device,
+                     positive_capacity, weak_capacity):
+    """Equivalent masked sparse BCE with bounded TPU target shapes."""
+    p, pm = pad_indices(positive, capacity=positive_capacity, columns=4)
+    n, nm = pad_indices(weak, capacity=weak_capacity, columns=3)
+    p = torch.tensor(p, dtype=torch.long, device=device)
+    n = torch.tensor(n, dtype=torch.long, device=device)
+    pm = torch.tensor(pm, device=device)
+    nm = torch.tensor(nm, device=device)
+    pl = model.scores(features, p[:, 0], p[:, 1], p[:, 2]).gather(1, p[:, 3:4]).flatten()
+    nl = model.scores(features, n[:, 0], n[:, 1], n[:, 2])
+    positive_loss = (torch.nn.functional.softplus(-pl) * pm).sum() / pm.sum()
+    negative_loss = ((torch.nn.functional.softplus(nl) * nm[:, None]).sum()
+                     / (nm.sum().clamp(min=1) * nl.shape[1]))
+    has_weak = (nm.sum() > 0).to(nl.dtype)
+    return ((positive_loss + weight * negative_loss) / (1 + weight * has_weak),
+            positive_loss, negative_loss if weak else None)
+
+
 def train(torch, model, optimizer, rows, *, epochs, batch_size, pad, weight, seed,
-          device, progress, tracker):
+          device, progress, tracker, runtime=None, max_length=512, start_epoch=0):
+    _require(type(start_epoch) is int and start_epoch >= 0, "Invalid epoch offset")
+    _require(runtime is None or runtime.device == device, "Runtime/device mismatch")
+    fixed = runtime is not None and runtime.fixed_shapes
+    positive_capacity = batch_size * max(len(p) for _, p, _ in rows)
+    weak_capacity = max(1, batch_size * max(len(n) for _, _, n in rows))
     expected_pos = sum(len(p) for _, p, _ in rows)
     expected_weak = sum(len(n) for _, _, n in rows)
     history = []
     with progress.bar(total=epochs * math.ceil(len(rows) / batch_size),
                       desc="Training span model", unit="step") as bar:
-        for epoch in range(epochs):
+        for epoch in range(start_epoch, start_epoch + epochs):
+            if runtime is not None:
+                runtime.synchronize()
             begin = perf_counter()
             model.train()
             total = Counter()
             for batch in epoch_batches(rows, batch_size, seed=seed, epoch=epoch):
-                length = max(len(w.input_ids) for w, _, _ in batch)
-                ids = [list(w.input_ids) + [pad] * (length - len(w.input_ids)) for w, _, _ in batch]
-                mask = [list(w.attention_mask) + [0] * (length - len(w.input_ids)) for w, _, _ in batch]
+                length = max_length if fixed else max(len(w.input_ids) for w, _, _ in batch)
+                padded = [pad_window(w.input_ids, w.attention_mask, pad_id=pad, length=length)
+                          for w, _, _ in batch]
+                ids, mask = [i for i, _ in padded], [m for _, m in padded]
+                if fixed:
+                    while len(ids) < batch_size:
+                        ids.append([ids[0][0]] + [pad] * (length - 1))
+                        mask.append([1] + [0] * (length - 1))
                 positive = [(b, i, j, label) for b, (_, p, _) in enumerate(batch) for i, j, label in p]
                 weak = [(b, i, j) for b, (_, _, n) in enumerate(batch) for i, j in n]
                 optimizer.zero_grad(set_to_none=True)
                 features = model(torch.tensor(ids, device=device), torch.tensor(mask, device=device))
-                loss, pl, nl = span_loss(torch, model, features, positive, weak,
-                                         weight=weight, device=device)
+                if fixed:
+                    loss, pl, nl = padded_span_loss(
+                        torch, model, features, positive, weak, weight=weight, device=device,
+                        positive_capacity=positive_capacity, weak_capacity=weak_capacity)
+                else:
+                    loss, pl, nl = span_loss(torch, model, features, positive, weak,
+                                             weight=weight, device=device)
                 _require(bool(torch.isfinite(loss).item()), "Nonfinite span training loss")
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-                optimizer.step()
+                if runtime is None:
+                    optimizer.step()
+                else:
+                    runtime.optimizer_step(optimizer)
                 total.update({"train_steps": 1, "windows_trained": len(batch),
                               "positive_span_type_targets": len(positive),
                               "weak_candidate_spans": len(weak),
                               "loss": loss.item(), "positive_loss": pl.item() * len(positive),
                               "weak_loss": (nl.item() * len(weak)) if nl is not None else 0})
-                bar.set_description_str(f"Training span epoch {epoch + 1}/{epochs}", refresh=False)
+                bar.set_description_str(f"Training span epoch {epoch + 1}/{start_epoch + epochs}", refresh=False)
                 bar.set_postfix(loss=f"{total['loss']/total['train_steps']:.4f}", refresh=False)
                 bar.update()
             _require(total["windows_trained"] == len(rows)
                      and total["positive_span_type_targets"] == expected_pos
                      and total["weak_candidate_spans"] == expected_weak, "Incomplete epoch")
+            if runtime is not None:
+                runtime.synchronize()
             elapsed = perf_counter() - begin
             row = {"epoch": epoch + 1, "train_steps": total["train_steps"],
                    "windows_trained": total["windows_trained"],
@@ -352,8 +394,11 @@ def summarize(known, representable, matches, predicted, labels):
 
 def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
              max_length, stride, max_width, threshold, device, progress,
-             geometry_policy="atomic_v1"):
+             geometry_policy="atomic_v1", runtime=None, chunk_size=4096):
     """Exhaustively score candidates, stream counts; no top-k or annotation mask."""
+    _require(runtime is None or runtime.device == device, "Runtime/device mismatch")
+    _require(type(chunk_size) is int and 1 <= chunk_size <= 4096, "Invalid eval chunk size")
+    fixed = runtime is not None and runtime.fixed_shapes
     known, representable, matches, predicted, reasons = (Counter() for _ in range(5))
     candidate_total = 0
     selected = [d for d in docs if d["document_id"] in held_ids]
@@ -377,21 +422,31 @@ def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
                 by_pair = defaultdict(list)
                 for i, j, label in reference:
                     by_pair[i, j].append(label)
-                features = model(torch.tensor([w.input_ids], device=device),
-                                 torch.tensor([w.attention_mask], device=device))
+                ids, mask = (pad_window(w.input_ids, w.attention_mask,
+                                        pad_id=tokenizer.pad_token_id, length=max_length)
+                             if fixed else (w.input_ids, w.attention_mask))
+                features = model(torch.tensor([ids], device=device),
+                                 torch.tensor([mask], device=device))
+                # Materialize features once before scoring many chunks on a lazy device.
+                if fixed:
+                    runtime.synchronize()
                 pairs = list(candidate_pairs(r))
-                for start in range(0, len(pairs), 4096):
-                    chunk = pairs[start:start + 4096]
-                    idx = torch.tensor(chunk, device=device)
-                    logits = model.scores(features, torch.zeros(len(chunk), dtype=torch.long, device=device),
+                for start in range(0, len(pairs), chunk_size):
+                    chunk = pairs[start:start + chunk_size]
+                    inputs = (chunk + [(0, 0)] * (chunk_size - len(chunk))) if fixed else chunk
+                    idx = torch.tensor(inputs, device=device)
+                    logits = model.scores(features, torch.zeros(len(inputs), dtype=torch.long, device=device),
                                           idx[:, 0], idx[:, 1])
                     _require(bool(torch.isfinite(logits).all().item()), "Nonfinite evaluation logits")
                     decisions = logits >= cutoff
+                    if fixed:
+                        # Trim dummy pairs on CPU; never count their decisions or references.
+                        decisions = decisions.detach().cpu()[:len(chunk)]
                     predicted.update({i: n for i, n in enumerate(decisions.sum(dim=0).tolist())})
                     # References are used only for counting matches AFTER scoring all candidates.
                     refs = [(q, label) for q, pair in enumerate(chunk) for label in by_pair.get(pair, ())]
                     if refs:
-                        ref_idx = torch.tensor(refs, device=device)
+                        ref_idx = torch.tensor(refs, device="cpu" if fixed else device)
                         hit = decisions[ref_idx[:, 0], ref_idx[:, 1]].tolist()
                         matches.update(label for (_, label), yes in zip(refs, hit) if yes)
                     candidate_total += len(chunk)
