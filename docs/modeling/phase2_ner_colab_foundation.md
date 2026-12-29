@@ -253,3 +253,111 @@ treinar os cinco encoders reais, estabilidade de sessões, convergência
 ou desempenho científico. O protocolo original continua silver,
 `training_ready=false`. Checkpoints, Optuna, divisão interna ligada aos
 loops e persistência/retomada Colab ainda são etapas posteriores.
+
+## HPO completo: protocolo v1 e execução retomável
+
+O módulo `phase2_ner_hpo` usa as duas arquiteturas atômicas nos cinco
+encoders registrados. Para cada fold externo, treina em três folds e
+faz validação interna no fold seguinte (módulo cinco). O corpus entregue
+ao ajuste de hiperparâmetros não inclui documentos nem anotações do fold
+externo. O inventário silver permanece fixo e o pré-flight dual atômico
+precisa ter o mesmo hash de manifesto. As revisões dos checkpoints
+públicos HF são fixadas por SHA por encoder no grupo. Hash das fontes,
+contrato, geometria, orçamento de época e política de seleção ficam
+congelados no protocolo; mudanças requerem um grupo novo.
+
+### Espaço e seleção
+
+Optuna TPE, maximização da utilidade exploratória, sem pruner externo:
+learning rate log-uniforme de 5e-6 a 5e-5; batch 1/2/4; stride
+64/128/256; negativos fracos 8/16/32/64 por janela; peso 0.1/0.25/0.5/1.
+GlobalPointer também busca limiar de 0.35 a 0.90 em passos de 0.05.
+Max length e largura de span permanecem em 512. Orçamento padrão 40
+épocas, validação interna a cada 2 épocas e na última, mínimo de 8
+épocas antes de early stopping, paciência de 5 avaliações consecutivas
+sem melhora (10 épocas entre validações). O melhor epoch pode ser
+anterior ao último; empate favorece a época mais antiga. O refit reinicia
+o checkpoint público e treina todos os quatro folds de treino por
+exatamente o número selecionado de épocas, sem usar o fold externo em
+early stopping. Ties entre trials favorecem o primeiro trial.
+
+Utilidade = (0,75 recall micro observado + 0,25 recall macro sobre
+labels com positivos conhecidos) × min(1, 3×positivos/número de
+predições). Se não houver predições, o fator é 1. É uma penalização
+soft por volume de saída excessivo, NÃO F1, precisão ou classificação
+de predições não adjudicadas como falsos positivos. Métricas originais,
+utilidade e seus componentes ficam separados no MLflow. A escolha
+do fator 3 e pesos micro/macro é um hiperparâmetro metodológico
+fixo deste protocolo exploratório, não uma propriedade dos dados.
+
+### Persistência
+
+Cada grupo privado em `data/processed/phase2_ner_hpo/<group>` possui
+`optuna.sqlite`, `mlflow_ner_a.sqlite`, protocolo, revisões dos
+modelos, resultados agregados por trial e refit, e um lock de escritor
+único. Um trial RUNNING é retomado com seus hiperparâmetros originais e
+identidade do mesmo run MLflow. Em cada validação, no final e ao atingir
+o orçamento suave, salva-se um checkpoint CPU de parâmetros+otimizador
+e estado de épocas, validado pelo hash de identidade. Uma perda súbita
+de sessão pode exigir repetir épocas após o último checkpoint; o MLflow
+pode conter registros de tentativa repetida para esses passos. A
+semente depende da época, porém a execução em hardware diferente não
+é bit a bit idêntica. O orçamento em minutos não interrompe uma época
+no meio. `--recover-lock` só após confirmar que o escritor anterior
+não existe; `--abandon-running` marca apenas um estudo explicitamente
+selecionado como FAIL, sem apagar o checkpoint. Nunca remover o lock
+de um processo ativo. Trials completos mantêm JSON e métricas, não
+os pesos enormes do checkpoint. Os refits preservam pesos com
+`--keep-final-model` (opcional; dezenas de GB para todo o grid).
+
+Ao finalizar um grupo real, **todos os 50 estudos** precisam ter pelo
+menos a quantidade solicitada de trials completos, nenhum RUNNING.
+Um plano imutável congela os 50 vencedores antes de qualquer avaliação
+externa; novos trials no grupo ficam proibidos. O consolidado de CV
+usa exclusivamente os cinco refits completos por arquitetura/encoder.
+Não mistura resultados antigos NER01 ou schemas anteriores.
+
+O armazenamento persistente do notebook é um Drive **privado** montado,
+com um escritor por vez. SQLite e operações de renomeação em Drive FUSE
+não oferecem as mesmas garantias de um disco local; fazer backup
+periódico do grupo em repouso e encerrar sessões de forma limpa. O
+backend de checkpoints apenas lê seus próprios arquivos locais via
+`torch.load(weights_only=True)`; não copiar pesos externos não confiáveis
+para o grupo. A pasta e o banco precisam continuar no mesmo caminho
+absoluto em cada sessão para o MLflow. Trocar TPU/GPU/CPU não muda o
+nome do grupo. Não publicar dados, banco ou pesos no GitHub.
+
+### Validar a integração real em CPU (sintético, sem dados privados)
+
+```powershell
+git pull --ff-only origin feature/phase2-ner-colab-foundation
+python -m pip install -e ".[hpo]"
+python -m pytest -q
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+python -m legal_nlp.modeling.phase2_ner_hpo `
+  --synthetic-smoke --group "hpo_smoke_$stamp" --mode all `
+  --runtime cpu --trials 2 --max-epochs 2 --min-epochs 1 `
+  --eval-every 1 --patience 1
+```
+
+Esperado: dois estudos artificiais (BILOU e GlobalPointer), dois trials
+por estudo, refit e avaliação artificial cada, bases Optuna/MLflow reais.
+O mesmo group permite recuperar uma interrupção. Testes sem Torch
+validam política, separação, lock, retomada de trial simulado, congelamento
+e consolidação, mas não certificam a biblioteca Optuna ou atualização
+de modelo real; o smoke acima é obrigatório antes da execução completa.
+
+### Colab
+
+Usar o notebook `notebooks/phase2_ner_colab_optuna.ipynb`.
+Configure a pasta privada do Drive, o runtime selecionado, orçamento
+de trials (começar com 4, aumentar antes da finalização) e o tempo
+disponível. Execute os mesmos estudos em novas sessões hardware à
+medida que as cotas permitirem. As 50 combinações de treino podem ser
+distribuídas em sessões sucessivas selecionando subsets na fase tune,
+mas `--mode finalize` requer a matriz inteira. A conclusão utiliza
+`phase2_ner_hpo_summary` para produzir métricas agregadas JSON e MLflow
+dos pares encoder/arquitetura que completaram cinco folds. A
+representabilidade e o smoke computacional não tornam os dados gold;
+`training_ready=false`, precisão/F1 e falsos positivos verificados
+permanecem indisponíveis.
