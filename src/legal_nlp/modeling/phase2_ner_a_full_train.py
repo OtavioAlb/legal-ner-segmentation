@@ -275,7 +275,8 @@ def train_epochs(
 
 @contextmanager
 def local_mlflow(enabled: bool, root: Path, params: dict, *,
-                 experiment_name: str = "phase2_ner_a_silver_balanced"):
+                 experiment_name: str = "phase2_ner_a_silver_balanced",
+                 resume_run_id: str | None = None):
     """Opt-in local SQLite tracking; aggregate params/metrics only, no artifacts."""
     if not enabled:
         yield None
@@ -298,11 +299,21 @@ def local_mlflow(enabled: bool, root: Path, params: dict, *,
         experiment_id = experiment.experiment_id
         _require(experiment.artifact_location == artifact_root.as_uri(),
                  "Existing MLflow artifact location differs from private local location")
-    with mlflow.start_run(experiment_id=experiment_id) as run:
-        mlflow.log_params(params)
+    if resume_run_id is not None:
+        previous = mlflow.get_run(resume_run_id)
+        _require(previous.info.experiment_id == experiment_id,
+                 "Resumed MLflow run belongs to a different experiment")
+        _require(all(previous.data.params.get(k) == str(v) for k, v in params.items()),
+                 "Resumed MLflow run parameters differ")
+    start = (mlflow.start_run(run_id=resume_run_id) if resume_run_id is not None
+             else mlflow.start_run(experiment_id=experiment_id))
+    with start as run:
+        if resume_run_id is None:
+            mlflow.log_params(params)
         yield {
             "run_id": run.info.run_id,
             "log_metrics": mlflow.log_metrics,
+            "set_tag": lambda name, value: mlflow.set_tag(name, value),
         }
 
 
