@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from ..io.jsonl import read_jsonl
 from .hf_tokenizer_adapter import (
-    decode_bilou, encode_windows, load_fast_tokenizer, tokenize_document,
+    decode_bilou, encode_windows, load_fast_tokenizer,
 )
 from .ner03_span_probe import _geometry
 from .phase2_ner_ab_protocol import ENCODERS, SCHEMA as CONTRACT_SCHEMA
@@ -25,6 +25,8 @@ from .phase2_ner_a_evaluation import (
 )
 from .provisional_preflight import assess_provisional_corpus
 from .token_alignment import AlignmentError, Span, project_bilou
+from .span_atomic_geometry import atomic_interval
+from .token_atomic_bilou import token_geometry_view
 
 IGNORE_INDEX = -100
 
@@ -69,6 +71,7 @@ def prepare_silver_doc(
     tokenizer: Any, doc: dict, positives: list[dict], overlaps: set[str],
     vocabulary: list[str], *, max_length: int = 512, stride: int = 128,
     pseudo_o_per_window: int = 0, o_buffer: int = 3,
+    token_geometry_policy: str = "strict_v1",
 ) -> tuple[list[tuple[Any, list[int]]], dict[str, int]]:
     """Conservatively project isolated exact positives; protect ALL positives.
 
@@ -80,7 +83,12 @@ def prepare_silver_doc(
              and type(o_buffer) is int and 0 <= o_buffer <= 64,
              "Invalid weak-O parameters")
     text, doc_id = doc["text"], doc["document_id"]
-    tokenized = tokenize_document(tokenizer, doc_id, text)
+    tokenized, tag_view, representatives, atoms = token_geometry_view(
+        tokenizer, doc_id, text, policy=token_geometry_policy)
+    representative_set = set(representatives)
+    if atoms is not None:
+        starts = {a.start: i for i, a in enumerate(atoms)}
+        ends = {a.end: i for i, a in enumerate(atoms)}
     windows = encode_windows(tokenizer, tokenized, max_length=max_length, stride=stride)
     lookup = {tag: i for i, tag in enumerate(vocabulary)}
     token_count = len(tokenized.input_ids)
@@ -91,10 +99,19 @@ def prepare_silver_doc(
         for idx, (start, end) in enumerate(tokenized.offsets):
             if start < a["end"] and a["start"] < end:
                 original_positives.add(idx)
+    # An unaligned positive can intersect the tail of an atom without
+    # intersecting its representative's raw offset. Protect the whole atom
+    # before applying the buffer so that it cannot be sampled as weak O.
+    protection_base = set(original_positives)
+    if atoms is not None:
+        for atom in atoms:
+            members = range(atom.first_token, atom.last_token + 1)
+            if any(i in original_positives for i in members):
+                protection_base.update(members)
     protected = set()
-    for i in original_positives:
+    for i in protection_base:
         protected.update(range(max(0, i-o_buffer), min(token_count, i+o_buffer+1)))
-    assert original_positives <= protected
+    assert original_positives <= protection_base <= protected
     candidates = {}
     discarded = Counter()
     for a in positives:
@@ -102,7 +119,10 @@ def prepare_silver_doc(
         if rid in overlaps:
             discarded["overlapping_positive"] += 1
             continue
-        interval, _reason = _geometry(text, tokenized.offsets, a["start"], a["end"])
+        if atoms is None:
+            interval, _reason = _geometry(text, tokenized.offsets, a["start"], a["end"])
+        else:
+            interval, _reason = atomic_interval(text, atoms, starts, ends, a["start"], a["end"])
         if interval is None:
             discarded["unaligned_positive"] += 1
             continue
@@ -112,14 +132,14 @@ def prepare_silver_doc(
             continue
         span = Span(doc_id, "NER", a["label"], a["start"], a["end"])
         try:
-            tags = project_bilou(text, doc_id, "NER", [span], tokenized.offsets)
-            if decode_bilou(tokenized, "NER", tags, source_text=text) != [span]:
+            tags = project_bilou(text, doc_id, "NER", [span], tag_view.offsets)
+            if decode_bilou(tag_view, "NER", tags, source_text=text) != [span]:
                 discarded["positive_roundtrip_mismatch"] += 1
                 continue
         except (AlignmentError, ValueError):
             discarded["positive_roundtrip_mismatch"] += 1
             continue
-        candidates[rid] = {i: tag for i, tag in enumerate(tags) if tag != "O"}
+        candidates[rid] = {representatives[i]: tag for i, tag in enumerate(tags) if tag != "O"}
     competing = defaultdict(set)
     for rid, tags in candidates.items():
         for i in tags:
@@ -142,7 +162,10 @@ def prepare_silver_doc(
         "positive_not_projected_spans": len(positives) - len(candidates),
         "document_subtokens": token_count,
         "known_positive_subtokens_protected": len(original_positives),
+        "extra_atomic_subtokens_protected": len(protection_base - original_positives),
         "window_count": len(windows),
+        "tag_positions": len(representatives),
+        "context_only_subtokens": token_count - len(representatives),
     })
     counts.update({"excluded:" + reason: count for reason, count in discarded.items()})
     for w in windows:
@@ -151,7 +174,7 @@ def prepare_silver_doc(
         for position, (global_idx, owns) in enumerate(
             zip(w.global_token_indices, w.loss_mask)
         ):
-            if global_idx is None or not owns:
+            if global_idx is None or not owns or global_idx not in representative_set:
                 continue
             if global_idx in source_labels:
                 targets[position] = lookup[source_labels[global_idx]]
@@ -186,6 +209,7 @@ def evaluate_positive_holdout(
     annotation_by_doc: dict[str, list[dict]], overlap_by_doc: dict[str, set[str]],
     vocabulary: list[str], predict_window: WindowScores,
     *, max_length: int, stride: int, on_document: Callable[[], None] | None = None,
+    token_geometry_policy: str = "strict_v1",
 ) -> dict:
     """Exclusive Phase-2 holdout inference; aggregate-only positive-known scoring."""
     _require(bool(held_out_ids) and bool(train_ids) and train_ids.isdisjoint(held_out_ids),
@@ -202,16 +226,20 @@ def evaluate_positive_holdout(
     projection_counts = Counter()
     for doc in sorted(selected_docs, key=lambda d: d["document_id"]):
         doc_id, text = doc["document_id"], doc["text"]
-        tokenized = tokenize_document(tokenizer, doc_id, text)
+        tokenized, tag_view, representatives, atoms = token_geometry_view(
+            tokenizer, doc_id, text, policy=token_geometry_policy)
         windows = encode_windows(tokenizer, tokenized, max_length=max_length, stride=stride)
         # Run inference on all windows, including documents/windows with
         # zero known positives. No labels, targets or test-selected thresholds.
         spans, invalid = infer_document_spans(
             tokenized, text, windows, vocabulary, predict_window,
+            tag_view=tag_view if atoms is not None else None,
+            representatives=representatives if atoms is not None else None,
         )
         predictions.update(spans)
         totals.update({"documents_evaluated": 1, "windows_evaluated": len(windows),
                        "subtokens_evaluated": len(tokenized.input_ids),
+                       "tag_positions_evaluated": len(representatives),
                        "invalid_predicted_span_geometry": invalid})
 
         positives = annotation_by_doc.get(doc_id, [])
@@ -224,8 +252,12 @@ def evaluate_positive_holdout(
         rows, counts = prepare_silver_doc(
             tokenizer, doc, positives, overlap_by_doc.get(doc_id, set()),
             vocabulary, max_length=max_length, stride=stride, pseudo_o_per_window=0,
+            token_geometry_policy=token_geometry_policy,
         )
-        projected = reference_from_projected_rows(tokenized, text, rows, vocabulary)
+        projected = reference_from_projected_rows(
+            tokenized, text, rows, vocabulary,
+            tag_view=tag_view if atoms is not None else None,
+            representatives=representatives if atoms is not None else None)
         _require(projected <= reference and len(projected) == counts["positive_projected_spans"],
                  "Projected holdout positive accounting mismatch")
         known.update(reference)
@@ -247,7 +279,9 @@ def evaluate_positive_holdout(
         "positive_projection_counts": dict(sorted(projection_counts.items())),
         "evaluation_scope": "phase_2_held_out_fold_only",
         "match_policy": "exact_document_label_character_offsets",
-        "decoding": "document_global_constrained_bilou",
+        "decoding": ("document_global_constrained_bilou" if token_geometry_policy == "strict_v1"
+                     else "atomic_representative_constrained_bilou"),
+        "token_geometry_policy": token_geometry_policy,
         "all_held_out_windows_evaluated": True,
         "threshold_selected_on_holdout": False,
         "optimizer_updates_on_holdout": False,
