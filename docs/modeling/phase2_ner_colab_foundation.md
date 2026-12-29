@@ -109,3 +109,44 @@ contagens agregadas e a fração de viabilidade geométrica por encoder.
 Não iniciar HPO com base apenas nessa fração; ainda é preciso integrar e
 validar a geometria no treinamento e na inferência, além de resolver os
 testes relacionados ao isolamento do PyTorch.
+
+## Política atômica integrada ao GlobalPointer
+
+O diagnóstico real dos cinco tokenizers motivou `atomic_v1`, agora
+a política padrão do NER03 e do pré-flight. Cada sequência bruta conserva
+todos os token IDs e posições originais, incluindo offsets vazios e tokens
+de espaços. A geometria agrupa offsets de comprimento positivo que se
+sobrepõem, e só admite endpoints atômicos exatos, depois de excluir espaços
+das extremidades da geometria. A enumeração comprimida usa posições
+originais de início e fim; não cria pares cruzando lacunas não brancas.
+A projeção e a avaliação usam a mesma regra, com propriedade da primeira
+janela que contém o span completo. Anotações originais permanecem intactas.
+Positivos sobrepostos e multilabel continuam independentes. Negativos
+fracos protegem todos os positivos conhecidos e seus arredores.
+
+Para repetir a política anterior estrita, usar `--geometry-policy strict_v1`
+no NER03 ou `--span-geometry-policy strict_v1` no pré-flight. A política
+geométrica é registrada no relatório e no MLflow. A versão atual não
+modifica a política BILOU do NER01/NER02; RoBERTaLexPT ainda pode bloquear
+documentos nessa abordagem. Não afirmar que a nova representação melhora
+o recall preditivo antes de treinamento real.
+
+Repetir o pré-flight com saída de nome novo e `--span-geometry-policy atomic_v1`
+para conferir a paridade entre diagnóstico e adaptador real:
+
+```powershell
+git pull --ff-only origin feature/phase2-ner-colab-foundation
+python -m pytest -q
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+python -m legal_nlp.modeling.phase2_ner_colab_preflight `
+  --snapshot "data/processed/provisional_2026_12_28" `
+  --contract "data/processed/phase2_ner_ab_silver_contract_v1.json" `
+  --span-geometry-policy atomic_v1 `
+  --output "data/processed/phase2_ner_colab_atomic_preflight_$stamp.json"
+```
+
+O smoke Torch executa as mesmas verificações em um interpretador Python
+novo para evitar contaminação da cache global do Dynamo entre testes.
+O subprocesso não ignora falhas: erros no forward, loss, backward,
+otimizador ou avaliação fazem o teste pai falhar. Não é uma correção
+da instalação do PyTorch caso o erro ocorra também em processo novo.
