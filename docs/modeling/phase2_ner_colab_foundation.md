@@ -126,10 +126,10 @@ fracos protegem todos os positivos conhecidos e seus arredores.
 
 Para repetir a política anterior estrita, usar `--geometry-policy strict_v1`
 no NER03 ou `--span-geometry-policy strict_v1` no pré-flight. A política
-geométrica é registrada no relatório e no MLflow. A versão atual não
-modifica a política BILOU do NER01/NER02; RoBERTaLexPT ainda pode bloquear
-documentos nessa abordagem. Não afirmar que a nova representação melhora
-o recall preditivo antes de treinamento real.
+geométrica é registrada no relatório e no MLflow. Nesse primeiro estágio, a política BILOU ainda era estrita e RoBERTaLexPT
+bloqueava documentos. A próxima seção descreve a extensão atômica ao
+BILOU. Não afirmar que a nova representação melhora o recall preditivo
+antes de treinamento real.
 
 Repetir o pré-flight com saída de nome novo e `--span-geometry-policy atomic_v1`
 para conferir a paridade entre diagnóstico e adaptador real:
@@ -150,3 +150,40 @@ novo para evitar contaminação da cache global do Dynamo entre testes.
 O subprocesso não ignora falhas: erros no forward, loss, backward,
 otimizador ou avaliação fazem o teste pai falhar. Não é uma correção
 da instalação do PyTorch caso o erro ocorra também em processo novo.
+
+## Política atômica no BILOU (NER01/NER02)
+
+O pré-flight passou a aceitar `--token-geometry-policy atomic_v1` (padrão)
+e `--span-geometry-policy atomic_v1` simultaneamente. BILOU usa os mesmos
+átomos geométricos do GlobalPointer, mas continua uma representação plana.
+Cada átomo tem uma única posição de tag, associada ao primeiro token bruto
+que intersecta a sua região não branca. Todos os tokens brutos, inclusive
+offsets vazios, espaços e subtokens redundantes, permanecem no input; os
+demais não recebem supervisão nem são decodificados como entidades.
+Atribuição e decodificação são feitas na mesma sequência de átomos, com
+limites de caracteres exatos. Lacunas não brancas separam a decodificação.
+Positivos sobrepostos continuam excluídos da projeção plana; qualquer
+átomo intersectando um positivo conhecido é protegido de O fraco, mesmo
+se o positivo não puder ser projetado. Não há edição de anotações.
+
+O treinador completo legado ainda usa `strict_v1` por padrão. Para a
+nova política, selecionar explicitamente `--token-geometry-policy atomic_v1`
+em `phase2_ner_a_full_train`. A geometria fica registrada nos parâmetros
+do MLflow e no JSON. Os relatórios atômicos usam schema v2; o agregador CV
+legado v1 não os combina com os resultados de três épocas anteriores.
+O pré-flight usa schema v3 e registra as duas políticas. Ainda falta
+validar os cinco tokenizers reais no BILOU, o treinamento com Torch e a
+execução Colab com Optuna e aceleração. O pré-flight não altera
+`training_ready=false` nem certifica precisão/F1.
+
+```powershell
+git pull --ff-only origin feature/phase2-ner-colab-foundation
+python -m pytest -q
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+python -m legal_nlp.modeling.phase2_ner_colab_preflight `
+  --snapshot "data/processed/provisional_2026_12_28" `
+  --contract "data/processed/phase2_ner_ab_silver_contract_v1.json" `
+  --span-geometry-policy atomic_v1 `
+  --token-geometry-policy atomic_v1 `
+  --output "data/processed/phase2_ner_colab_dual_atomic_preflight_$stamp.json"
+```
