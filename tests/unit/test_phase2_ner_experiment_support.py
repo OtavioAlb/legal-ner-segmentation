@@ -35,6 +35,8 @@ class HardwareTests(unittest.TestCase):
             if name == "torch":
                 return SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True,
                                                             device_count=lambda: 1))
+            if name == "torch_tpu":
+                raise ModuleNotFoundError("torch_tpu", name="torch_tpu")
             return SimpleNamespace(device_type=lambda: "TPU")
 
         result = hardware_inventory(importer, {"PJRT_DEVICE": "TPU"})
