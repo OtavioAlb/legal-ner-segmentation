@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import itertools
-import sys
 import tempfile
 from contextlib import chdir, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from _mock_modules import patch_module_entries
 from unittest.mock import patch
 import json
 import random
@@ -250,7 +250,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             (snapshot / "effective_labels.json").write_text(json.dumps({
                 "labels": [tag[2:] for tag in VOCAB if tag.startswith("U-")],
             }), encoding="utf-8")
-            with (patch.dict(sys.modules, {"torch": torch, "transformers": transformers}),
+            with (patch_module_entries({"torch": torch, "transformers": transformers}),
                   patch(prefix + "assess_provisional_corpus", return_value={
                       "report": {"source_manifest_sha256": "fake"}, "overlap_rows": [],
                   }),
