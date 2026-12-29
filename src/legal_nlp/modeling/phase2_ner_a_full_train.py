@@ -26,6 +26,7 @@ from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .provisional_preflight import assess_provisional_corpus
 from .phase2_ner_experiment_support import silver_tracking_metrics
 from .progress import ProgressReporter
+from .token_atomic_bilou import TOKEN_GEOMETRY_POLICIES
 
 TrainingRow = tuple[PreparedWindow, list[int]]
 
@@ -35,6 +36,7 @@ def prepare_full_training(
     annotations: dict[str, list[dict]], overlaps: dict[str, set[str]],
     vocabulary: list[str], *, max_length: int, stride: int, pseudo_o_per_window: int,
     on_document: Callable[[], None] | None = None,
+    token_geometry_policy: str = "strict_v1",
 ) -> tuple[list[TrainingRow], dict]:
     """Keep every positive-bearing window from every eligible training document."""
     _require(bool(train_ids) and bool(held_out_ids) and train_ids.isdisjoint(held_out_ids),
@@ -58,6 +60,7 @@ def prepare_full_training(
             tokenizer, doc, positives, overlaps.get(doc_id, set()), vocabulary,
             max_length=max_length, stride=stride,
             pseudo_o_per_window=pseudo_o_per_window,
+            token_geometry_policy=token_geometry_policy,
         )
         counts.update(projection)
         documents_contributing += bool(rows)
@@ -297,8 +300,10 @@ def run_full_training(
     stride: int = 128, learning_rate: float = 2e-5, device: str = "cpu",
     allow_download: bool = False, evaluate_held_out: bool = False,
     use_mlflow: bool = False, progress_mode: str = "off",
+    token_geometry_policy: str = "strict_v1",
 ) -> dict:
     """Train on all eligible windows of the fixed Phase-2 training partition."""
+    _require(token_geometry_policy in TOKEN_GEOMETRY_POLICIES, "Unknown token geometry policy")
     started = perf_counter()
     progress = ProgressReporter(progress_mode)
     timings: dict[str, float] = {}
@@ -352,6 +357,7 @@ def run_full_training(
             tokenizer, documents, train_ids, held_ids, annotations, overlaps, vocabulary,
             max_length=max_length, stride=stride, pseudo_o_per_window=pseudo_o_per_window,
             on_document=lambda: bar.update(1),
+            token_geometry_policy=token_geometry_policy,
         )
     timings["training_target_preparation_seconds"] = perf_counter() - stage_started
     _require(sum(len(annotations[i]) for i in train_ids | held_ids) ==
@@ -396,6 +402,7 @@ def run_full_training(
         "pseudo_o_per_window": pseudo_o_per_window, "weak_o_weight": weak_o_weight,
         "seed": seed, "split_seed": 42, "max_length": max_length, "stride": stride,
         "learning_rate": learning_rate, "device": device,
+        "token_geometry_policy": token_geometry_policy,
         "training_ready": False, "negative_coverage_verified": False,
     }
     evaluation = None
@@ -451,6 +458,7 @@ def run_full_training(
                     tokenizer, documents, train_ids, held_ids, annotations, overlaps,
                     vocabulary, predict_window, max_length=max_length, stride=stride,
                     on_document=lambda: bar.update(1),
+                    token_geometry_policy=token_geometry_policy,
                 )
             timings["heldout_evaluation_seconds"] = perf_counter() - stage_started
             _require(raw["tokens"] == evaluation["subtokens_evaluated"],
@@ -469,7 +477,9 @@ def run_full_training(
         if tracker:
             tracker["log_metrics"](timings, step=epochs)
     return {
-        "schema_version": "phase2_ner_a_silver_balanced_full_train.v1",
+        "schema_version": ("phase2_ner_a_silver_balanced_full_train.v1"
+                           if token_geometry_policy == "strict_v1"
+                           else "phase2_ner_a_silver_balanced_full_train.v2"),
         "kind": "exploratory_fixed_budget_silver_train_not_benchmark",
         **params, **coverage,
         "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
@@ -498,6 +508,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--experiment", choices=("NER01", "NER02"), required=True)
     parser.add_argument("--encoder", choices=tuple(ENCODERS), required=True)
+    parser.add_argument("--token-geometry-policy", choices=TOKEN_GEOMETRY_POLICIES,
+                        default="strict_v1")
     parser.add_argument("--held-out-fold", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -525,13 +537,13 @@ def main() -> None:
         acknowledge_weak_o=args.acknowledge_weak_o, seed=args.seed,
         learning_rate=args.learning_rate, device=args.device, allow_download=args.allow_download,
         evaluate_held_out=args.evaluate_held_out, use_mlflow=args.mlflow,
-        progress_mode=args.progress,
+        progress_mode=args.progress, token_geometry_policy=args.token_geometry_policy,
     )
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
         stream.write("\n")
     keys = (
-        "experiment", "encoder", "held_out_fold", "epochs_completed", "train_steps",
+        "experiment", "encoder", "token_geometry_policy", "held_out_fold", "epochs_completed", "train_steps",
         "eligible_training_windows", "train_documents_prepared", "train_documents_contributing",
         "train_documents_without_eligible_windows", "positive_token_targets_per_epoch",
         "weak_o_token_targets_per_epoch", "mean_balanced_train_loss",
