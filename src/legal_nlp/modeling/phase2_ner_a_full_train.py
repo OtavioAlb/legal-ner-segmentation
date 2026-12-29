@@ -27,6 +27,7 @@ from .provisional_preflight import assess_provisional_corpus
 from .phase2_ner_experiment_support import silver_tracking_metrics
 from .progress import ProgressReporter
 from .token_atomic_bilou import TOKEN_GEOMETRY_POLICIES
+from .phase2_ner_accelerator import pad_token_batch
 
 TrainingRow = tuple[PreparedWindow, list[int]]
 
@@ -169,14 +170,19 @@ def train_epochs(
     weak_o_weight: float, device: str, seed: int,
     on_epoch: Callable[[dict], None] | None = None,
     on_step: Callable[[dict], None] | None = None,
+    runtime=None, max_length: int = 512, start_epoch: int = 0,
 ) -> list[dict]:
-    """Fixed-budget SGD; no early stopping, held-out inference or model selection."""
+    """Run complete epochs; optional runtime and epoch offset for external orchestration."""
+    _require(type(start_epoch) is int and start_epoch >= 0, "Invalid epoch offset")
+    _require(runtime is None or runtime.device == device, "Runtime/device mismatch")
     _require(type(epochs) is int and 1 <= epochs <= 50, "Invalid fixed training epochs")
     expected = Counter(t for _, targets in rows for t in targets)
     expected_pos = sum(n for t, n in expected.items() if t > 0)
     history = []
-    for epoch in range(epochs):
-        if device == "cuda":
+    for epoch in range(start_epoch, start_epoch + epochs):
+        if runtime is not None:
+            runtime.synchronize()
+        elif device == "cuda":
             torch.cuda.synchronize()
         epoch_started = perf_counter()
         model.train()
@@ -189,6 +195,9 @@ def train_epochs(
                 seen.add(key)
             collated = collate_rows(batch, pad_token_id=pad_token_id,
                                     weak_o_weight=weak_o_weight, vocab_size=vocab_size)
+            if runtime is not None and runtime.fixed_shapes:
+                collated = pad_token_batch(collated, pad_id=pad_token_id, length=max_length,
+                                           batch_size=batch_size, ignore_index=IGNORE_INDEX)
             input_ids = torch.tensor(collated["input_ids"], device=device)
             attention = torch.tensor(collated["attention_mask"], device=device)
             targets = torch.tensor(collated["targets"], device=device)
@@ -212,8 +221,8 @@ def train_epochs(
                     "loss_sum": float(loss.item()),
                     "positive_targets": int(pos.sum().item()),
                     "weak_o_targets": int(weak.sum().item()),
-                    "positive_loss_sum": float(per_token[pos].sum().item()),
-                    "weak_o_loss_sum": float(per_token[weak].sum().item()),
+                    "positive_loss_sum": float((per_token * pos).sum().item()),
+                    "weak_o_loss_sum": float((per_token * weak).sum().item()),
                     "positive_exact_tag": int(((argmax == targets) & pos).sum().item()),
                     "positives_predicted_o": int(((argmax == 0) & pos).sum().item()),
                     "weak_o_predicted_o": int(((argmax == 0) & weak).sum().item()),
@@ -221,7 +230,10 @@ def train_epochs(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0,
                                           error_if_nonfinite=True)
-            optimizer.step()
+            if runtime is None:
+                optimizer.step()
+            else:
+                runtime.optimizer_step(optimizer)
             if on_step is not None:
                 on_step({
                     "epoch": epoch + 1, "step_in_epoch": totals["steps"],
@@ -231,7 +243,9 @@ def train_epochs(
                  and totals["positive_targets"] == expected_pos
                  and totals["weak_o_targets"] == expected[0],
                  "Incomplete epoch supervision/coverage")
-        if device == "cuda":
+        if runtime is not None:
+            runtime.synchronize()
+        elif device == "cuda":
             torch.cuda.synchronize()
         elapsed = perf_counter() - epoch_started
         row = {
