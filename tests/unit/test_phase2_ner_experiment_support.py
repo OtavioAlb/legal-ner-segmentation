@@ -122,7 +122,8 @@ class GeometryPreflightTests(unittest.TestCase):
             for d in docs}
         reports = audit_encoder(SyntheticCharacterTokenizer(), docs, annotations, {},
                                 ["O", "B-ENT_A", "I-ENT_A", "L-ENT_A", "U-ENT_A"],
-                                max_length=10, stride=3, max_width=8)
+                                max_length=10, stride=3, max_width=8,
+                                span_geometry_policy="strict_v1")
         span = reports["span_globalpointer"]
         self.assertEqual(span["documents_blocked"], 1)
         self.assertEqual(span["documents_scanned"], 1)
@@ -135,6 +136,18 @@ class GeometryPreflightTests(unittest.TestCase):
         self.assertEqual(reports["token_bilou"]["documents_total"], 2)
         self.assertNotIn("space", str(reports))
 
+
+    def test_atomic_preflight_accepts_whitespace_context_and_keeps_known_positive(self):
+        docs = [{"document_id": "a", "phase": "phase_2", "text": "A BCD"}]
+        annotations = {"a": [{"document_id": "a", "phase": "phase_2", "task": "NER",
+                              "label": "ENT_A", "region_id": "r", "start": 2, "end": 4}]}
+        report = audit_encoder(SyntheticCharacterTokenizer(), docs, annotations, {},
+                               ["O", "B-ENT_A", "I-ENT_A", "L-ENT_A", "U-ENT_A"],
+                               max_length=10, stride=3, max_width=8)
+        span = report["span_globalpointer"]
+        self.assertTrue(span["geometry_compatible_all_documents"])
+        self.assertEqual(span["documents_blocked"], 0)
+        self.assertEqual(span["representable_known_positive_spans"], 1)
 
     def test_every_encoder_gets_mandatory_mlflow_run_even_on_load_failure(self):
         docs = [{"document_id": str(i), "phase": "phase_2"} for i in range(35)]
