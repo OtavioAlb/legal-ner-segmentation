@@ -1,7 +1,11 @@
 """Offline candidate/partial supervision checks and optional tiny Torch model."""
 import importlib.util
+import os
 import random
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from collections import Counter
 from types import SimpleNamespace
 
@@ -11,6 +15,7 @@ from legal_nlp.modeling.phase2_ner_b_globalpointer import (
 )
 from legal_nlp.modeling.progress import ProgressReporter
 from legal_nlp.modeling.synthetic_baseline import SyntheticCharacterTokenizer
+from legal_nlp.modeling.span_atomic_geometry import analyze_offsets, probe_positives
 
 LABELS = ["ENT_A", "ENT_B", "ENT_C"]
 GEOMETRY = dict(max_length=10, stride=3, max_width=8)
@@ -93,40 +98,124 @@ class GeometryTests(unittest.TestCase):
         self.assertIsNone(result["by_label"]["ENT_C"]["observed_exact_recall"])
 
 
+class AtomicGlobalPointerTests(unittest.TestCase):
+    class MixedOffsets(SyntheticCharacterTokenizer):
+        text = "AB CDEF GH"
+        raw_offsets = [(0, 0), (0, 1), (0, 2), (1, 2), (2, 3), (3, 4),
+                       (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10)]
+
+        def __call__(self, text, **kwargs):
+            if text == self.text and not kwargs.get("add_special_tokens"):
+                return {"input_ids": list(range(1, 13)), "offset_mapping": self.raw_offsets}
+            return super().__call__(text, **kwargs)
+
+    def test_original_raw_tokens_preserved_and_unique_owned_character_geometry(self):
+        tokenizer = self.MixedOffsets()
+        document = {"document_id": "a", "phase": "phase_2", "text": tokenizer.text}
+        config = dict(max_length=8, stride=3, max_width=6)
+        td, windows, ranges = document_geometry(tokenizer, document, **config)
+        self.assertEqual(td.input_ids, tuple(range(1, 13)))
+        self.assertEqual(td.offsets, tuple(tokenizer.raw_offsets))
+        _, atoms = analyze_offsets(document["text"], td.input_ids, td.offsets)
+        start_map = {a.first_token: a.start for a in atoms}
+        end_map = {a.last_token: a.end for a in atoms}
+        expected = {(a.start, b.end) for i, a in enumerate(atoms) for b in atoms[i:]
+                    if b.last_token - a.first_token + 1 <= config["max_width"]
+                    and any(w.token_start <= a.first_token <= b.last_token < w.token_end
+                            for w in windows)}
+        actual = []
+        for w, r in zip(windows, ranges):
+            for i, j in candidate_pairs(r):
+                actual.append((start_map[w.global_token_indices[i]],
+                               end_map[w.global_token_indices[j]]))
+        self.assertEqual(set(actual), expected)
+        self.assertEqual(len(actual), len(expected))
+        self.assertIn((0, 2), actual)
+        self.assertNotIn((1, 2), actual)
+        self.assertNotIn((2, 4), actual)
+
+    def test_projection_agrees_with_diagnostic_and_preserves_overlap(self):
+        tokenizer = self.MixedOffsets()
+        document = {"document_id": "a", "phase": "phase_2", "text": tokenizer.text}
+        config = dict(max_length=8, stride=3, max_width=6)
+        td, windows, ranges = document_geometry(tokenizer, document, **config)
+        positives = [ann(0, 2), ann(0, 2, "ENT_B"), ann(0, 4), ann(1, 2),
+                     ann(3, 10), ann(8, 10)]
+        targets, known, reasons = project_positives(
+            document, td.offsets, windows, ranges, positives, LABELS, config["max_width"])
+        _, atoms = analyze_offsets(document["text"], td.input_ids, td.offsets)
+        probe = probe_positives(document["text"], atoms, positives,
+                                raw_token_count=len(td.input_ids), special_token_count=2,
+                                **config)
+        self.assertEqual(reasons["representable"], probe["feasible_with_atomic_geometry"])
+        self.assertEqual(reasons["atomic_boundary_mismatch"], 1)
+        self.assertEqual(reasons["exceeds_candidate_width"], 1)
+        self.assertEqual(sum(known.values()), len(positives))
+        self.assertEqual(sum(map(len, targets.values())), reasons["representable"])
+        self.assertTrue(any((i, j, 0) in row and (i, j, 1) in row
+                            for row in targets.values() for i, j, label in row if label == 0))
+
+    def test_atomic_candidates_do_not_cross_nonwhitespace_gap(self):
+        from legal_nlp.modeling.span_atomic_geometry import atomic_candidate_ranges
+        _, atoms = analyze_offsets("A!BC", [1, 2, 3], [(0, 1), (2, 3), (3, 4)])
+        window = SimpleNamespace(token_start=0, token_end=3,
+                                 global_token_indices=(None, 0, 1, 2, None))
+        ranges = atomic_candidate_ranges("A!BC", atoms, window, 0, 8)
+        self.assertEqual(set(candidate_pairs(ranges)), {(1, 1), (2, 2), (2, 3), (3, 3)})
+
+
+def _exercise_torch(testcase):
+    self = testcase
+    import torch
+
+    class Encoder(torch.nn.Module):
+        config = SimpleNamespace(hidden_size=8)
+        def __init__(self):
+            super().__init__()
+            self.embedding = torch.nn.Embedding(100002, 8)
+
+        def forward(self, input_ids, attention_mask):
+            return SimpleNamespace(last_hidden_state=self.embedding(input_ids))
+
+    model = build_model(torch, Encoder(), len(LABELS), head_size=4)
+    optimizer = torch.optim.AdamW(model.parameters())
+    features = model(torch.tensor([[1, 2, 3]]), torch.ones((1, 3), dtype=torch.long))
+    loss, _, _ = span_loss(torch, model, features, [(0, 0, 1, 0), (0, 0, 1, 1)],
+                           [(0, 2, 2)], weight=.25, device="cpu")
+    self.assertTrue(torch.isfinite(loss).item())
+    loss.backward()
+    optimizer.step()
+    # Force every pair/type above threshold; evaluate exact counting without storing predictions.
+    for parameter in model.parameters():
+        parameter.data.zero_()
+    result = evaluate(torch, model, SyntheticCharacterTokenizer(), [doc()],
+                      {"a": [ann(0, 2), ann(0, 2, "ENT_B"), ann(0, 9)]},
+                      {"a"}, LABELS, **GEOMETRY, threshold=.5, device="cpu",
+                      progress=ProgressReporter("off"))
+    self.assertEqual(result["exact_known_matches"], 2)
+    self.assertEqual(result["known_positive_spans"], 3)
+    self.assertEqual(result["predicted_unique_spans"], result["candidate_span_type_pairs_evaluated"])
+    self.assertEqual(result["unadjudicated_predictions"], result["predicted_unique_spans"] - 2)
+
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Optional Torch is unavailable")
 class TorchTests(unittest.TestCase):
     def test_head_loss_backward_and_streamed_evaluation(self):
-        import torch
-
-        class Encoder(torch.nn.Module):
-            config = SimpleNamespace(hidden_size=8)
-            def __init__(self):
-                super().__init__()
-                self.embedding = torch.nn.Embedding(100002, 8)
-
-            def forward(self, input_ids, attention_mask):
-                return SimpleNamespace(last_hidden_state=self.embedding(input_ids))
-
-        model = build_model(torch, Encoder(), len(LABELS), head_size=4)
-        optimizer = torch.optim.AdamW(model.parameters())
-        features = model(torch.tensor([[1, 2, 3]]), torch.ones((1, 3), dtype=torch.long))
-        loss, _, _ = span_loss(torch, model, features, [(0, 0, 1, 0), (0, 0, 1, 1)],
-                               [(0, 2, 2)], weight=.25, device="cpu")
-        self.assertTrue(torch.isfinite(loss).item())
-        loss.backward()
-        optimizer.step()
-        # Force every pair/type above threshold; evaluate exact counting without storing predictions.
-        for parameter in model.parameters():
-            parameter.data.zero_()
-        result = evaluate(torch, model, SyntheticCharacterTokenizer(), [doc()],
-                          {"a": [ann(0, 2), ann(0, 2, "ENT_B"), ann(0, 9)]},
-                          {"a"}, LABELS, **GEOMETRY, threshold=.5, device="cpu",
-                          progress=ProgressReporter("off"))
-        self.assertEqual(result["exact_known_matches"], 2)
-        self.assertEqual(result["known_positive_spans"], 3)
-        self.assertEqual(result["predicted_unique_spans"], result["candidate_span_type_pairs_evaluated"])
-        self.assertEqual(result["unadjudicated_predictions"], result["predicted_unique_spans"] - 2)
+        # A previous suite import can leave Torch Dynamo's global registry
+        # partially initialized. Test actual forward/backward/optimizer/eval
+        # in a fresh interpreter; propagate any child failure, never skip it.
+        env = os.environ.copy()
+        source = str(Path(__file__).resolve().parents[2] / "src")
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH", ""))))
+        process = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--torch-smoke-child"],
+            capture_output=True, text=True, timeout=300, env=env)
+        self.assertEqual(process.returncode, 0, process.stdout + "\n" + process.stderr)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--torch-smoke-child"]:
+        _exercise_torch(unittest.TestCase())
+    else:
+        unittest.main()
