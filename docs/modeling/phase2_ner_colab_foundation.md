@@ -82,3 +82,30 @@ formas/sincronizações, e smoke em hardware real.
    checkpoints privados.
 4. Integrar Optuna e MLflow, persistência e retomada no Colab.
 5. Executar a matriz completa de estudos e os cinco folds externos.
+
+## Diagnóstico dos offsets brutos após pré-flight
+
+Quando a política geométrica estrita bloquear um tokenizer, não confundir
+cobertura indeterminada com recall zero. O diagnóstico abaixo contabiliza
+offsets vazios, espaços, duplicatas, sobreposições, inversões e lacunas
+de caracteres. Também testa uma geometria atômica conservadora: grupos
+de tokens sobrepostos, sem descartar os tokens do input do encoder,
+e exclusão de espaços e offsets vazios apenas como endpoints. Mede
+possibilidade de representar o span original exatamente e caber na janela.
+Não é um adaptador de treinamento validado; não altera anotações ou token IDs.
+
+```powershell
+git pull --ff-only origin feature/phase2-ner-colab-foundation
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+python -m legal_nlp.modeling.phase2_ner_offset_diagnostics `
+  --snapshot "data/processed/provisional_2026_12_28" `
+  --contract "data/processed/phase2_ner_ab_silver_contract_v1.json" `
+  --allow-download `
+  --output "data/processed/phase2_ner_offset_diagnostics_$stamp.json"
+```
+
+O experimento MLflow `phase2_ner_raw_offset_diagnostics` recebe apenas
+contagens agregadas e a fração de viabilidade geométrica por encoder.
+Não iniciar HPO com base apenas nessa fração; ainda é preciso integrar e
+validar a geometria no treinamento e na inferência, além de resolver os
+testes relacionados ao isolamento do PyTorch.
