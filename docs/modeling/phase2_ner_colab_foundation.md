@@ -187,3 +187,69 @@ python -m legal_nlp.modeling.phase2_ner_colab_preflight `
   --token-geometry-policy atomic_v1 `
   --output "data/processed/phase2_ner_colab_dual_atomic_preflight_$stamp.json"
 ```
+
+## Backend de execução e smoke sintético
+
+A geometria real foi confirmada para os 35 documentos e as duas
+arquiteturas em todos os cinco encoders. A nova camada de execução é
+`phase2_ner_accelerator`. Em modo automático, prioridade TPU > CUDA > CPU
+no runtime disponível; não aloca nem troca o tipo de hardware do Colab.
+Se a sessão anuncia TPU e a inicialização falha, o processo termina
+explicitamente: não inicia treino na CPU por engano.
+
+O backend nativo TorchTPU (`torch_tpu`) é preferido para novas
+instalações, conforme as documentações oficiais do
+[PyTorch](https://docs.pytorch.org/get-started/additional-platforms/) e
+[Google Cloud](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu).
+O PyTorch/XLA foi descontinuado; o adaptador XLA (API 2.8 ou posterior)
+permanece para runtimes antigos que já o utilizam. A escolha explícita
+`--tpu-backend torch_tpu` ou `--tpu-backend xla` evita misturar ambos
+no mesmo processo; em modo automático, XLA é tentado somente se o
+pacote nativo estiver ausente. Instalação nativa quebrada não é mascarada
+por fallback. Não instalar dependências TPU no ambiente Windows/CUDA.
+A implementação usa um dispositivo por processo, sem SPMD nem
+treinamento distribuído; a eficiência e o suporte a operações reais
+precisam ser medidos nas sessões Colab.
+
+Os loops de treino BILOU e GlobalPointer aceitam o runtime e um
+deslocamento de época sem modificar as CLIs antigas. Para TPU, o
+comprimento e a dimensão de batch são fixos, com filas fictícias
+sem supervisão. A loss esparsa do GlobalPointer usa máscaras de
+pares fictícios; o denominador é o número de positivos/negativos
+reais. A inferência de spans usa blocos preenchidos e remove os
+pares fictícios antes de contar predições. As janelas e os textos
+originais não são alterados. Por enquanto, usa-se precisão padrão
+FP32; não habilitar AMP ou compilações opcionais antes do smoke
+e do benchmark real. Não há descarte de último batch.
+
+O CLI `phase2_ner_runtime_smoke` utiliza BERTs pequenos inicializados
+aleatoriamente, quatro documentos sintéticos, duas labels, uma época,
+um batch final incompleto, e os caminhos reais de projeção, loss,
+backward, AdamW e avaliação completa de cada arquitetura. Verifica
+explicitamente a alteração finita de parâmetros do head em ambas.
+Não baixa checkpoints, não lê dados privados e não salva modelos.
+O MLflow é obrigatório (experimento `phase2_ner_runtime_smoke`),
+com parâmetros, ambiente, contagens, tempos e métricas agregadas.
+O comando abaixo exercita também o caminho de formas fixas na CPU:
+
+```powershell
+git pull --ff-only origin feature/phase2-ner-colab-foundation
+python -m pytest -q
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+python -m legal_nlp.modeling.phase2_ner_runtime_smoke `
+  --runtime cpu `
+  --exercise-fixed-shapes `
+  --output "data/processed/phase2_ner_runtime_smoke_cpu_$stamp.json"
+```
+
+Na sessão Colab com GPU ou TPU, executar o mesmo módulo com
+`--runtime cuda` ou `--runtime tpu` (respectivamente), sem a opção
+`--exercise-fixed-shapes`, com nome de saída novo e prefixo
+correspondente. Para runtime TPU novo consultar instrução de instalação
+do PyTorch nativo na página oficial; não misturar versões incompatíveis
+do torch e do plugin. O resultado identifica backend, dispositivo e
+versões reais. Smoke sintético bem-sucedido não certifica capacidade de
+treinar os cinco encoders reais, estabilidade de sessões, convergência
+ou desempenho científico. O protocolo original continua silver,
+`training_ready=false`. Checkpoints, Optuna, divisão interna ligada aos
+loops e persistência/retomada Colab ainda são etapas posteriores.
