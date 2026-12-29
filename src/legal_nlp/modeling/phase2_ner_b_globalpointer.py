@@ -25,6 +25,11 @@ from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .phase2_ner_experiment_support import silver_tracking_metrics
 from .progress import ProgressReporter
 from .provisional_preflight import assess_provisional_corpus
+from .span_atomic_geometry import (AtomicCandidateRanges, analyze_offsets,
+                                   atomic_candidate_ranges, atomic_interval,
+                                   tokenize_atomic_document)
+
+GEOMETRY_POLICIES = ("atomic_v1", "strict_v1")
 
 
 class SpanTokenizerGeometryError(TokenizerAdapterError):
@@ -52,45 +57,76 @@ def candidate_ranges(text, offsets, window, previous_end, max_width):
 
 
 def candidate_pairs(ranges):
+    if isinstance(ranges, AtomicCandidateRanges):
+        yield from ranges.pairs()
+        return
     for i, lo, hi in ranges:
         for j in range(lo, hi + 1):
             yield i, j
 
 
-def document_geometry(tokenizer, doc, *, max_length, stride, max_width):
+def document_geometry(tokenizer, doc, *, max_length, stride, max_width,
+                      geometry_policy="atomic_v1"):
     """Geometry alone; no annotations used to enumerate candidate spans."""
     text = doc["text"]
-    tokenized = tokenize_document(tokenizer, doc["document_id"], text)
-    offsets = tokenized.offsets
-    if not all(text[a:b].strip() and (i == 0 or offsets[i - 1][1] <= a)
-               for i, (a, b) in enumerate(offsets)):
-        raise SpanTokenizerGeometryError(
-            "NER03 requires nonoverlapping non-whitespace token offsets")
+    _require(geometry_policy in GEOMETRY_POLICIES, "Unknown span geometry policy")
+    if geometry_policy == "atomic_v1":
+        tokenized, atoms = tokenize_atomic_document(tokenizer, doc["document_id"], text)
+    else:
+        tokenized = tokenize_document(tokenizer, doc["document_id"], text)
+        offsets = tokenized.offsets
+        if not all(text[a:b].strip() and (i == 0 or offsets[i - 1][1] <= a)
+                   for i, (a, b) in enumerate(offsets)):
+            raise SpanTokenizerGeometryError(
+                "NER03 requires nonoverlapping non-whitespace token offsets")
     windows = encode_windows(tokenizer, tokenized, max_length=max_length, stride=stride)
     ranges = []
     previous_end = 0
     for window in windows:
-        ranges.append(list(candidate_ranges(text, offsets, window, previous_end, max_width)))
+        if geometry_policy == "atomic_v1":
+            ranges.append(atomic_candidate_ranges(text, atoms, window, previous_end, max_width))
+        else:
+            ranges.append(list(candidate_ranges(text, tokenized.offsets, window, previous_end,
+                                                max_width)))
         previous_end = window.token_end
     return tokenized, windows, ranges
 
 
-def project_positives(doc, offsets, windows, ranges, positives, labels, max_width):
+def candidate_contains(ranges, start, end):
+    if isinstance(ranges, AtomicCandidateRanges):
+        return ranges.contains(start, end)
+    return any(a == start and lo <= end <= hi for a, lo, hi in ranges)
+
+def project_positives(doc, offsets, windows, ranges, positives, labels, max_width, *,
+                      geometry_policy="atomic_v1"):
     """Retain nested, partially overlapping and same-geometry multilabel spans."""
     label_ids = {label: i for i, label in enumerate(labels)}
     targets = defaultdict(set)
     reasons, known = Counter(), Counter()
     identities = set()
+    _require(geometry_policy in GEOMETRY_POLICIES, "Unknown span geometry policy")
+    if geometry_policy == "atomic_v1":
+        _, atoms = analyze_offsets(doc["text"], [0] * len(offsets), offsets)
+        _require(atoms is not None, "Invalid atomic projection geometry")
+        starts = {a.start: i for i, a in enumerate(atoms)}
+        ends = {a.end: i for i, a in enumerate(atoms)}
     for row in positives:
         _require(row["document_id"] == doc["document_id"] and row["task"] == "NER"
                  and row["phase"] == "phase_2" and row["label"] in label_ids,
                  "Unexpected positive annotation")
+        _require(type(row["start"]) is int and type(row["end"]) is int
+                 and 0 <= row["start"] < row["end"] <= len(doc["text"]),
+                 "Invalid positive source bounds")
         identity = (row["start"], row["end"], row["label"])
         _require(identity not in identities, "Duplicate labelled positive geometry")
         identities.add(identity)
         label = label_ids[row["label"]]
         known[label] += 1
-        bounds, reason = _geometry(doc["text"], offsets, row["start"], row["end"])
+        if geometry_policy == "atomic_v1":
+            bounds, reason = atomic_interval(doc["text"], atoms, starts, ends,
+                                            row["start"], row["end"])
+        else:
+            bounds, reason = _geometry(doc["text"], offsets, row["start"], row["end"])
         if bounds is None:
             reasons[reason] += 1
             continue
@@ -101,7 +137,7 @@ def project_positives(doc, offsets, windows, ranges, positives, labels, max_widt
         for w, w_ranges in zip(windows, ranges):
             if w.token_start <= first and last <= w.token_end:
                 i, j = w.global_token_indices.index(first), w.global_token_indices.index(last - 1)
-                _require(any(a == i and lo <= j <= hi for a, lo, hi in w_ranges),
+                _require(candidate_contains(w_ranges, i, j),
                          "Positive projection disagrees with candidate ownership")
                 targets[w.index].add((i, j, label))
                 reasons["representable"] += 1
@@ -122,13 +158,17 @@ def weak_candidates(window, ranges, offsets, positives, count, rng, *, buffer=3)
     """
     if not count:
         return []
-    starts = [a for a, _ in offsets]
+    # Zero-length context tokens can have out-of-order anchors. Only nonempty
+    # offsets form the monotone sequence used for nearest-neighbor protection.
+    nonempty = [(a, i) for i, (a, b) in enumerate(offsets) if a < b]
+    starts = [a for a, _ in nonempty]
     protected = set()
     for a in positives:
         touched = [i for i, (s, e) in enumerate(offsets) if s < a["end"] and a["start"] < e]
         if not touched:
             pos = bisect_left(starts, a["start"])
-            touched = [pos - 1, pos]
+            touched = [nonempty[k][1] for k in (pos - 1, pos)
+                       if 0 <= k < len(nonempty)]
         for i in touched:
             protected.update(range(max(0, i - buffer), min(len(offsets), i + buffer + 1)))
     # Prefix sum ensures no candidate crosses a protected subtoken.
@@ -141,7 +181,8 @@ def weak_candidates(window, ranges, offsets, positives, count, rng, *, buffer=3)
 
 
 def prepare_training(tokenizer, docs, annotations, train_ids, held_ids, labels, *,
-                     max_length, stride, max_width, weak_per_window, seed, on_document=None):
+                     max_length, stride, max_width, weak_per_window, seed, on_document=None,
+                     geometry_policy="atomic_v1"):
     _require(bool(train_ids) and bool(held_ids) and train_ids.isdisjoint(held_ids),
              "Invalid partition")
     chosen = [d for d in docs if d["document_id"] in train_ids]
@@ -152,9 +193,11 @@ def prepare_training(tokenizer, docs, annotations, train_ids, held_ids, labels, 
     for doc in sorted(chosen, key=lambda d: d["document_id"]):
         positives = annotations.get(doc["document_id"], [])
         tokenized, windows, ranges = document_geometry(
-            tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width)
+            tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width,
+            geometry_policy=geometry_policy)
         targets, _, reasons = project_positives(
-            doc, tokenized.offsets, windows, ranges, positives, labels, max_width)
+            doc, tokenized.offsets, windows, ranges, positives, labels, max_width,
+            geometry_policy=geometry_policy)
         counts.update(reasons)
         counts["source_positive_spans"] += len(positives)
         counts["documents_contributing"] += bool(targets)
@@ -308,7 +351,8 @@ def summarize(known, representable, matches, predicted, labels):
 
 
 def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
-             max_length, stride, max_width, threshold, device, progress):
+             max_length, stride, max_width, threshold, device, progress,
+             geometry_policy="atomic_v1"):
     """Exhaustively score candidates, stream counts; no top-k or annotation mask."""
     known, representable, matches, predicted, reasons = (Counter() for _ in range(5))
     candidate_total = 0
@@ -320,10 +364,11 @@ def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
     with torch.no_grad(), progress.bar(total=len(selected), desc="Evaluating holdout", unit="doc") as bar:
         for doc in selected:
             tokenized, windows, ranges = document_geometry(
-                tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width)
+                tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width,
+                geometry_policy=geometry_policy)
             targets, doc_known, why = project_positives(
                 doc, tokenized.offsets, windows, ranges, annotations.get(doc["document_id"], []),
-                labels, max_width)
+                labels, max_width, geometry_policy=geometry_policy)
             known.update(doc_known)
             reasons.update(why)
             for w, r in zip(windows, ranges):
@@ -360,9 +405,11 @@ def evaluate(torch, model, tokenizer, docs, annotations, held_ids, labels, *,
 def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=512,
         weak_per_window=16, weak_weight=.25, acknowledge_weak=False, threshold=.5,
         seed=42, learning_rate=2e-5, device="cpu", allow_download=False,
-        use_mlflow=False, progress_mode="auto", encoder_key="bertimbau"):
+        use_mlflow=False, progress_mode="auto", encoder_key="bertimbau",
+        geometry_policy="atomic_v1"):
     started = perf_counter()
     _require(encoder_key in ENCODERS, "Unregistered NER03 encoder")
+    _require(geometry_policy in GEOMETRY_POLICIES, "Unknown span geometry policy")
     _require(1 <= epochs <= 50 and 1 <= batch_size <= 16 and 1 <= max_width <= 512
              and 1 <= weak_per_window <= 64 and 0 < weak_weight <= 1 and acknowledge_weak
              and 0 < threshold < 1 and 0 < learning_rate <= 1e-3 and seed >= 0
@@ -389,7 +436,8 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
     labels = [tag[2:] for tag in vocabulary if tag.startswith("U-")]
     tokenizer = load_fast_tokenizer(ENCODERS[encoder_key], allow_download=allow_download)
     progress = ProgressReporter(progress_mode)
-    geometry = {"max_length": 512, "stride": 128, "max_width": max_width}
+    geometry = {"max_length": 512, "stride": 128, "max_width": max_width,
+                "geometry_policy": geometry_policy}
     with progress.bar(total=len(train_ids), desc="Preparing train documents", unit="doc") as bar:
         rows, coverage = prepare_training(tokenizer, docs, annotations, train_ids, held_ids, labels,
                                           **geometry, weak_per_window=weak_per_window, seed=seed,
@@ -412,6 +460,7 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
               "encoder": encoder_key, "phase": "phase_2", "held_out_fold": fold,
               "epochs": epochs, "batch_size": batch_size, "seed": seed, "split_seed": 42,
               "max_length": 512, "stride": 128, "max_span_width": max_width,
+              "span_geometry_policy": geometry_policy,
               "weak_candidates_per_window": weak_per_window, "weak_negative_weight": weak_weight,
               "prediction_threshold": threshold, "learning_rate": learning_rate, "device": device}
     progress.write(json.dumps({"event": "training_prepared", **coverage,
@@ -437,7 +486,7 @@ def run(snapshot, contract_path, *, fold=0, epochs=3, batch_size=2, max_width=51
         if tracker:
             tracker["log_metrics"]({**timings, **silver_tracking_metrics(ev)}, step=epochs)
         run_id = tracker["run_id"] if tracker else None
-    return {"schema_version": "phase2_ner_b_globalpointer_silver.v1", **params, **coverage,
+    return {"schema_version": "phase2_ner_b_globalpointer_silver.v2", **params, **coverage,
             "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
             "epochs_completed": len(history), "train_steps": sum(r["train_steps"] for r in history),
             "epoch_history": history, "timings": timings, "held_out_evaluation_performed": True,
@@ -456,6 +505,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--held-out-fold", type=int, default=0)
     parser.add_argument("--encoder", choices=tuple(ENCODERS), default="bertimbau")
+    parser.add_argument("--geometry-policy", choices=GEOMETRY_POLICIES, default="atomic_v1")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--max-span-width", type=int, default=512)
@@ -484,11 +534,11 @@ def main():
                  threshold=args.prediction_threshold, seed=args.seed,
                  learning_rate=args.learning_rate, device=args.device,
                  allow_download=args.allow_download, use_mlflow=args.mlflow, progress_mode=args.progress,
-                 encoder_key=args.encoder)
+                 encoder_key=args.encoder, geometry_policy=args.geometry_policy)
     with target.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, sort_keys=True, indent=2)
         stream.write("\n")
-    keys = ("experiment", "architecture", "encoder", "held_out_fold", "epochs_completed",
+    keys = ("experiment", "architecture", "encoder", "span_geometry_policy", "held_out_fold", "epochs_completed",
             "train_steps", "eligible_training_windows", "positive_span_type_targets_per_epoch",
             "weak_candidate_spans_per_epoch", "weak_span_type_targets_per_epoch", "timings",
             "training_ready", "mlflow_local_run_id")
