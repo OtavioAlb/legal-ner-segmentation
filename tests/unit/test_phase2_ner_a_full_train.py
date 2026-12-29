@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sys
 import tempfile
 import unittest
 from contextlib import chdir, contextmanager, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from _mock_modules import patch_module_entries
 from unittest.mock import patch
 
 from legal_nlp.modeling.phase2_ner_a_full_train import (
@@ -129,7 +129,7 @@ class FullPreparationTests(unittest.TestCase):
 
 class LocalTrackingTests(unittest.TestCase):
     def test_tracking_disabled_does_not_import_mlflow(self):
-        with patch.dict(sys.modules, {"mlflow": None}):
+        with patch_module_entries({"mlflow": None}):
             with local_mlflow(False, Path("."), {}) as tracker:
                 self.assertIsNone(tracker)
 
@@ -151,7 +151,7 @@ class LocalTrackingTests(unittest.TestCase):
             log_params=lambda params: calls.append(("params", params)),
             log_metrics=lambda metrics, **kwargs: calls.append(("metrics", metrics)),
         )
-        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, {"mlflow": mlflow}):
+        with tempfile.TemporaryDirectory() as temp, patch_module_entries({"mlflow": mlflow}):
             root = Path(temp).resolve()
             with local_mlflow(True, root, {"weak_o_weight": .25}) as tracker:
                 self.assertEqual(tracker["run_id"], "synthetic")
@@ -193,7 +193,7 @@ class TorchTrainingTests(unittest.TestCase):
             (snapshot / "effective_labels.json").write_text(json.dumps({
                 "labels": [tag[2:] for tag in VOCAB if tag.startswith("U-")],
             }), encoding="utf-8")
-            with (patch.dict(sys.modules, {"transformers": fake_transformers}),
+            with (patch_module_entries({"transformers": fake_transformers}),
                   patch(prefix + "assess_provisional_corpus", return_value={
                       "report": {"source_manifest_sha256": "fake"}, "overlap_rows": []}),
                   patch(prefix + "read_jsonl", side_effect=[docs, annotations]),
