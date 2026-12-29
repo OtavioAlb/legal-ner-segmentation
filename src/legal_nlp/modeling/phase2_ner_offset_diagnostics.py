@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -20,128 +19,8 @@ from .phase2_ner_a_full_train import local_mlflow
 from .phase2_ner_a_train import _require
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .provisional_preflight import assess_provisional_corpus
-from .token_alignment import plan_windows
+from .span_atomic_geometry import analyze_offsets, probe_positives
 
-
-@dataclass(frozen=True)
-class Atom:
-    start: int
-    end: int
-    first_token: int
-    last_token: int  # inclusive, measured on the original raw token sequence
-
-
-def analyze_offsets(text: str, ids, offsets) -> tuple[Counter, list[Atom] | None]:
-    """Inspect raw offset geometry without feeding the full document to a model."""
-    stats = Counter({"raw_tokens": len(ids) if isinstance(ids, (list, tuple)) else 0})
-    if (not isinstance(ids, (list, tuple)) or not isinstance(offsets, (list, tuple))
-            or len(ids) != len(offsets) or any(type(x) is not int for x in ids)):
-        stats["malformed_encoding"] += 1
-        return stats, None
-    groups = []
-    seen = set()
-    previous_raw_start, previous_start, previous_end = -1, -1, -1
-    invalid = False
-    for index, pair in enumerate(offsets):
-        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
-                or any(type(x) is not int for x in pair)):
-            stats["malformed_offset_pairs"] += 1
-            invalid = True
-            continue
-        start, end = pair
-        if not 0 <= start <= end <= len(text):
-            stats["out_of_bounds_or_reversed_offsets"] += 1
-            invalid = True
-            continue
-        if start < previous_raw_start:
-            stats["raw_nonmonotonic_start_tokens"] += 1
-        previous_raw_start = start
-        if start == end:
-            stats["zero_length_tokens"] += 1
-            if start == 0:
-                stats["zero_length_at_start"] += 1
-            elif start == len(text):
-                stats["zero_length_at_end"] += 1
-            else:
-                stats["zero_length_internal"] += 1
-            continue
-        stats["nonempty_offset_tokens"] += 1
-        if start < previous_start:
-            stats["nonempty_nonmonotonic_start_tokens"] += 1
-            invalid = True
-        if end < previous_end:
-            stats["nonempty_nonmonotonic_end_tokens"] += 1
-        previous_start, previous_end = start, end
-        if (start, end) in seen:
-            stats["duplicate_nonempty_offset_tokens"] += 1
-        seen.add((start, end))
-        segment = text[start:end]
-        if not segment.strip():
-            stats["whitespace_only_tokens"] += 1
-        else:
-            stats["leading_whitespace_tokens"] += int(segment[0].isspace())
-            stats["trailing_whitespace_tokens"] += int(segment[-1].isspace())
-        if groups and start < groups[-1][1]:
-            stats["overlap_connected_tokens"] += 1
-            group = groups[-1]
-            group[1] = max(group[1], end)
-            group[3] = index
-        else:
-            groups.append([start, end, index, index])
-    if invalid:
-        return stats, None
-    atoms = []
-    cursor = 0
-    missing = 0
-    for start, end, first, last in groups:
-        missing += sum(not c.isspace() for c in text[cursor:start])
-        cursor = end
-        while start < end and text[start].isspace():
-            start += 1
-        while end > start and text[end - 1].isspace():
-            end -= 1
-        if start == end:
-            stats["whitespace_only_groups"] += 1
-            continue
-        atoms.append(Atom(start, end, first, last))
-        stats["atomic_nonwhitespace_groups"] += 1
-    missing += sum(not c.isspace() for c in text[cursor:])
-    stats["uncovered_nonwhitespace_characters"] = missing
-    return stats, atoms
-
-
-def probe_positives(text, atoms: list[Atom], positives, *, raw_token_count,
-                    special_token_count, max_length=512, stride=128, max_width=512):
-    """Check exact canonical character boundaries and complete raw-token windows."""
-    starts = {a.start: i for i, a in enumerate(atoms)}
-    ends = {a.end: i for i, a in enumerate(atoms)}
-    _require(len(starts) == len(atoms) == len(ends), "Duplicate atomic endpoint")
-    windows = plan_windows(raw_token_count, max_length=max_length, stride=stride,
-                           special_tokens_count=special_token_count)
-    counts = Counter()
-    for pos in positives:
-        start, end = pos["start"], pos["end"]
-        _require(type(start) is int and type(end) is int and 0 <= start < end <= len(text),
-                 "Invalid source positive bounds")
-        if start not in starts or end not in ends:
-            counts["atomic_boundary_mismatch"] += 1
-            continue
-        first, last = starts[start], ends[end]
-        if first > last:
-            counts["atomic_boundary_mismatch"] += 1
-            continue
-        if any(text[atoms[i].end:atoms[i + 1].start].strip() for i in range(first, last)):
-            counts["uncovered_nonwhitespace_gap"] += 1
-            continue
-        left, right = atoms[first].first_token, atoms[last].last_token + 1
-        if right - left > max_width:
-            counts["exceeds_candidate_width"] += 1
-        elif not any(w.start <= left and right <= w.end for w in windows):
-            counts["crosses_all_windows"] += 1
-        else:
-            counts["feasible_with_atomic_geometry"] += 1
-    _require(sum(counts.values()) == len(positives), "Positive feasibility accounting mismatch")
-    return counts
 
 
 def audit_tokenizer(tokenizer, docs, annotations):
