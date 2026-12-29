@@ -15,6 +15,7 @@ dev = ["pytest>=8", "ruff>=0.8", "openpyxl>=3.1"]
 tokenization = ["transformers>=4.45,<6"]
 run-config = ["PyYAML>=6.0,<7"]
 experiment-tracking = ["mlflow>=3,<4"]
+hpo = ["optuna>=4,<6", "mlflow>=3,<4", "transformers>=4.45,<6", "tqdm>=4.66,<5"]
 training-progress = ["tqdm>=4.66,<5"]
 synthetic-smoke = ["transformers>=4.45,<6", "torch>=2.2", "PyYAML>=6.0,<7"]
 
