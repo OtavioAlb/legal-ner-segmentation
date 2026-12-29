@@ -18,14 +18,15 @@ from .hf_tokenizer_adapter import TokenizerAdapterError, load_fast_tokenizer
 from .phase2_ner_a_full_train import local_mlflow
 from .phase2_ner_a_train import _require, label_vocabulary, prepare_silver_doc
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
-from .phase2_ner_b_globalpointer import document_geometry, project_positives
+from .phase2_ner_b_globalpointer import GEOMETRY_POLICIES, document_geometry, project_positives
 from .phase2_ner_experiment_support import experiment_matrix, hardware_inventory
 from .provisional_preflight import assess_provisional_corpus
 
 
 def audit_encoder(tokenizer, docs, annotations, overlaps, vocabulary, *,
-                  max_length=512, stride=128, max_width=512):
+                  max_length=512, stride=128, max_width=512, span_geometry_policy="atomic_v1"):
     """Assess each architecture independently; keep complete denominators."""
+    _require(span_geometry_policy in GEOMETRY_POLICIES, "Unknown span geometry policy")
     labels = [tag[2:] for tag in vocabulary if tag.startswith("U-")]
     counts = {"token_bilou": Counter(), "span_globalpointer": Counter()}
     reasons = {key: Counter() for key in counts}
@@ -52,9 +53,11 @@ def audit_encoder(tokenizer, docs, annotations, overlaps, vocabulary, *,
                                            if k.startswith("excluded:")})
         try:
             td, windows, ranges = document_geometry(
-                tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width)
+                tokenizer, doc, max_length=max_length, stride=stride, max_width=max_width,
+                geometry_policy=span_geometry_policy)
             _, _, projection = project_positives(
-                doc, td.offsets, windows, ranges, positives, labels, max_width)
+                doc, td.offsets, windows, ranges, positives, labels, max_width,
+                geometry_policy=span_geometry_policy)
         except TokenizerAdapterError as exc:
             counts["span_globalpointer"]["documents_blocked"] += 1
             counts["span_globalpointer"]["known_positive_spans_in_blocked_documents"] += len(positives)
@@ -90,7 +93,8 @@ def audit_encoder(tokenizer, docs, annotations, overlaps, vocabulary, *,
 
 
 def run(snapshot: Path, contract_path: Path, *, encoders: list[str],
-        allow_download: bool = False) -> dict:
+        allow_download: bool = False, span_geometry_policy: str = "atomic_v1") -> dict:
+    _require(span_geometry_policy in GEOMETRY_POLICIES, "Unknown span geometry policy")
     root = Path("data/processed").resolve()
     snapshot, contract_path = snapshot.resolve(), contract_path.resolve()
     _require(snapshot.is_relative_to(root) and contract_path.is_relative_to(root),
@@ -123,6 +127,7 @@ def run(snapshot: Path, contract_path: Path, *, encoders: list[str],
         params = {"encoder": key, "checkpoint": ENCODERS[key],
                   "phase": "phase_2", "max_length": 512, "stride": 128, "max_span_width": 512,
                   "preferred_runtime": hardware["preferred_runtime"],
+                  "span_geometry_policy": span_geometry_policy,
                   "source_manifest_sha256": preflight["report"]["source_manifest_sha256"]}
         # Mandatory tracking for the new protocol; training is not started here.
         with local_mlflow(True, root, params,
@@ -136,7 +141,8 @@ def run(snapshot: Path, contract_path: Path, *, encoders: list[str],
             else:
                 result = {"encoder": key, "tokenizer_loaded": True,
                           "architectures": audit_encoder(tokenizer, selected, annotations,
-                                                           overlaps, vocabulary),
+                                                           overlaps, vocabulary,
+                                                           span_geometry_policy=span_geometry_policy),
                           "mlflow_local_run_id": tracker["run_id"]}
             result["elapsed_seconds"] = perf_counter() - started
             metrics = {"tokenizer_loaded": int(result["tokenizer_loaded"]),
@@ -146,7 +152,8 @@ def run(snapshot: Path, contract_path: Path, *, encoders: list[str],
                                 if type(v) in (int, float, bool)})
             tracker["log_metrics"](metrics, step=0)
         reports.append(result)
-    return {"schema_version": "phase2_ner_colab_geometry_preflight.v1",
+    return {"schema_version": "phase2_ner_colab_geometry_preflight.v2",
+            "span_geometry_policy": span_geometry_policy,
             "source_manifest_sha256": preflight["report"]["source_manifest_sha256"],
             "phase": "phase_2", "documents": 35, "known_positive_spans": 1138,
             "hardware": hardware, "encoders": reports, "planned_matrix": experiment_matrix(),
@@ -162,6 +169,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--encoders", nargs="+", choices=tuple(ENCODERS), default=list(ENCODERS))
     parser.add_argument("--allow-download", action="store_true")
+    parser.add_argument("--span-geometry-policy", choices=GEOMETRY_POLICIES, default="atomic_v1")
     args = parser.parse_args()
     target = args.output.resolve()
     root = Path("data/processed").resolve()
@@ -169,11 +177,11 @@ def main():
              and target.suffix.lower() == ".json" and target.parent.is_dir()
              and not target.exists(), "Output must be a new JSON outside the private snapshot")
     result = run(args.snapshot, args.contract, encoders=args.encoders,
-                 allow_download=args.allow_download)
+                 allow_download=args.allow_download, span_geometry_policy=args.span_geometry_policy)
     with target.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2, sort_keys=True)
         stream.write("\n")
-    summary = {k: result[k] for k in ("hardware", "encoders", "training_ready")}
+    summary = {k: result[k] for k in ("hardware", "encoders", "span_geometry_policy", "training_ready")}
     print(json.dumps({**summary, "output": str(target)}, ensure_ascii=False, indent=2))
 
 
