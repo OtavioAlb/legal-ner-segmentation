@@ -349,15 +349,50 @@ de modelo real; o smoke acima é obrigatório antes da execução completa.
 
 ### Colab
 
-Usar o notebook `notebooks/phase2_ner_colab_optuna.ipynb`.
-Configure a pasta privada do Drive, o runtime selecionado, orçamento
-de trials (começar com 4, aumentar antes da finalização) e o tempo
-disponível. Execute os mesmos estudos em novas sessões hardware à
-medida que as cotas permitirem. As 50 combinações de treino podem ser
-distribuídas em sessões sucessivas selecionando subsets na fase tune,
-mas `--mode finalize` requer a matriz inteira. A conclusão utiliza
-`phase2_ner_hpo_summary` para produzir métricas agregadas JSON e MLflow
-dos pares encoder/arquitetura que completaram cinco folds. A
-representabilidade e o smoke computacional não tornam os dados gold;
+Usar o notebook `notebooks/phase2_ner_colab_optuna.ipynb` da branch de
+trabalho. Abrir/copy para o Drive privado, selecionar TPU (v5e-1/v6e-1),
+GPU ou CPU no menu e configurar `RUNTIME` explicitamente. Em uma mudança de
+hardware, excluir/desconectar a sessão anterior e conectar uma sessão nova.
+
+Executar as etapas em ordem:
+
+1. Confirmar o hardware antes de qualquer instalação (JAX em subprocesso
+   para TPU; teste CUDA para GPU). Se a TPU não inicializar nesse ponto,
+   tentar uma sessão nova ou GPU; não forçar variáveis de topologia.
+2. Montar o Drive, clonar/atualizar a branch sem descartar alterações e
+   preparar os inputs privados. A extração do ZIP normaliza separadores
+   do Windows, recusa caminhos inseguros e arquivos divergentes e não
+   reextrai quando os inputs já estão presentes.
+3. Vincular `data/processed`, instalar as dependências HPO e validar o
+   backend em subprocesso independente. Instalar TorchTPU somente na
+   sessão TPU nativa, se ausente; XLA é alternativa explícita preexistente.
+4. Executar o smoke sintético das duas arquiteturas na sessão atual.
+   O relatório deve confirmar o acelerador escolhido, atualização dos
+   parâmetros das duas arquiteturas e ID de execução MLflow. Não há
+   fallback silencioso para CPU.
+5. Depois de revisar o smoke, habilitar `START_HPO = True` e manter
+   `PILOT = True` para testar BERTimbau, ambas as arquiteturas, fold 0,
+   um trial total por estudo e orçamento inicial de 60 minutos. O piloto
+   pertence ao mesmo grupo definitivo `phase2_ner_hpo_v1`, mantendo o
+   máximo de 40 épocas, mínimo de 8, avaliação a cada 2 e paciência de 5
+   avaliações. Depois do piloto, `PILOT = False` amplia a matriz para os
+   cinco encoders e cinco folds, com quatro trials iniciais por estudo
+   (aumentar a meta antes do congelamento).
+6. Executar os mesmos estudos em novas sessões conforme as cotas.
+   As 50 combinações podem ser distribuídas por subsets durante o tuning,
+   mas `--mode finalize` requer todos os estudos completos com a meta
+   definida e congela a matriz inteira antes da avaliação externa.
+   Habilitar `START_SUMMARY` somente após haver resultados de refits e
+   nenhum treino em andamento.
+
+Manter o mesmo grupo, política de épocas e caminho privado do Drive ao
+retomar. Não publicar saídas de execução do notebook no GitHub. Os testes
+`tests/unit/test_phase2_ner_colab_notebook.py` verificam a estrutura limpa,
+a extração, a rejeição de conflitos/caminhos inválidos e os bloqueios do
+smoke/HPO sem necessitar de corpus ou hardware externo; não certificam TPU.
+
+A conclusão usa `phase2_ner_hpo_summary` para métricas agregadas JSON e
+MLflow dos pares encoder/arquitetura que completaram os cinco folds.
+Representabilidade e smoke computacional não tornam os dados gold:
 `training_ready=false`, precisão/F1 e falsos positivos verificados
 permanecem indisponíveis.
