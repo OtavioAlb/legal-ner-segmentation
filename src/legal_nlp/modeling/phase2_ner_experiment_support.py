@@ -14,6 +14,38 @@ from .phase2_ner_a_train import fold_partition
 from .phase2_ner_ab_protocol import ENCODERS
 
 
+def tpu_advertised(env: dict) -> bool:
+    return any(bool(env.get(k)) for k in (
+        "COLAB_TPU_ADDR", "TPU_NAME", "TPU_WORKER_ID", "TPU_VISIBLE_CHIPS",
+        "TPU_ACCELERATOR_TYPE", "TPU_PROCESS_BOUNDS", "TPU_VISIBLE_DEVICES",
+    )) or str(env.get("PJRT_DEVICE", "")).upper() == "TPU"
+
+
+def probe_tpu_backend(torch, importer, requested="auto"):
+    """Prefer native TorchTPU; try XLA only when TorchTPU is absent."""
+    if requested not in {"auto", "torch_tpu", "xla"}:
+        raise ValueError("Unknown TPU backend")
+    if requested != "xla":
+        try:
+            importer("torch_tpu")
+        except ModuleNotFoundError as exc:
+            if requested == "torch_tpu" or exc.name != "torch_tpu":
+                raise
+        else:
+            # torch.device triggers native backend registration when needed.
+            device = torch.device("tpu:0")
+            accelerator = torch.accelerator
+            if (getattr(device, "type", None) != "tpu"
+                    or getattr(accelerator.current_accelerator(), "type", None) != "tpu"
+                    or not accelerator.is_available()):
+                raise RuntimeError("Native TorchTPU runtime unavailable")
+            return "torch_tpu", device
+    xr = importer("torch_xla.runtime")
+    if str(xr.device_type()).upper() != "TPU":
+        raise RuntimeError("Requested XLA TPU is not available")
+    return "xla", None
+
+
 def hardware_inventory(import_module: Callable = importlib.import_module,
                        environ: dict | None = None) -> dict[str, Any]:
     """Report the current runtime, not accelerator availability on other VMs.
@@ -25,11 +57,8 @@ def hardware_inventory(import_module: Callable = importlib.import_module,
     env = os.environ if environ is None else environ
     result = {
         "torch_available": False, "cuda_available": False, "cuda_device_count": 0,
-        "tpu_advertised": any(bool(env.get(k)) for k in
-                              ("COLAB_TPU_ADDR", "TPU_NAME", "TPU_WORKER_ID", "TPU_VISIBLE_CHIPS",
-                               "TPU_ACCELERATOR_TYPE", "TPU_PROCESS_BOUNDS"))
-                          or str(env.get("PJRT_DEVICE", "")).upper() == "TPU",
-        "tpu_available": False, "tpu_probe": "not_advertised",
+        "tpu_advertised": tpu_advertised(env),
+        "tpu_available": False, "tpu_probe": "not_advertised", "tpu_backend": None,
         "preferred_runtime": "cpu", "current_trainers_support_tpu": False,
     }
     try:
@@ -40,11 +69,12 @@ def hardware_inventory(import_module: Callable = importlib.import_module,
             result["cuda_device_count"] = int(torch.cuda.device_count())
     except (ImportError, RuntimeError, OSError) as exc:
         result["torch_probe_error"] = type(exc).__name__
-    if result["tpu_advertised"]:
+    if result["tpu_advertised"] and result["torch_available"]:
         try:
-            runtime = import_module("torch_xla.runtime")
-            result["tpu_available"] = str(runtime.device_type()).upper() == "TPU"
-            result["tpu_probe"] = "detected" if result["tpu_available"] else "not_tpu"
+            backend, _ = probe_tpu_backend(torch, import_module)
+            result["tpu_available"] = True
+            result["tpu_backend"] = backend
+            result["tpu_probe"] = "detected"
         except (ImportError, RuntimeError, OSError, AttributeError) as exc:
             result["tpu_probe"] = type(exc).__name__
     if result["tpu_available"]:
