@@ -24,6 +24,7 @@ from .phase2_ner_a_train import (
 )
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .provisional_preflight import assess_provisional_corpus
+from .phase2_ner_experiment_support import silver_tracking_metrics
 from .progress import ProgressReporter
 
 TrainingRow = tuple[PreparedWindow, list[int]]
@@ -256,7 +257,8 @@ def train_epochs(
 
 
 @contextmanager
-def local_mlflow(enabled: bool, root: Path, params: dict):
+def local_mlflow(enabled: bool, root: Path, params: dict, *,
+                 experiment_name: str = "phase2_ner_a_silver_balanced"):
     """Opt-in local SQLite tracking; aggregate params/metrics only, no artifacts."""
     if not enabled:
         yield None
@@ -271,7 +273,7 @@ def local_mlflow(enabled: bool, root: Path, params: dict):
              "MLflow tracking paths must remain local under data/processed")
     mlflow.set_tracking_uri("sqlite:///" + db.as_posix())
     mlflow.autolog(disable=True)
-    name = "phase2_ner_a_silver_balanced"
+    name = experiment_name
     experiment = mlflow.get_experiment_by_name(name)
     if experiment is None:
         experiment_id = mlflow.create_experiment(name, artifact_location=artifact_root.as_uri())
@@ -460,16 +462,12 @@ def run_full_training(
             evaluation["diagnostic_only"] = True
             evaluation["fold0_previously_observed"] = held_out_fold == 0
             if tracker:
-                keys = ("known_positive_spans", "exact_known_matches", "observed_exact_recall",
-                        "observed_exact_recall_representable", "predicted_unique_spans",
-                        "unadjudicated_predictions", "raw_argmax_o_rate")
-                tracker["log_metrics"]({f"heldout_{k}": evaluation[k] for k in keys
-                                        if evaluation[k] is not None}, step=epochs)
+                tracker["log_metrics"](silver_tracking_metrics(evaluation), step=epochs)
+        steps = sum(row["train_steps"] for row in history)
+        timings["total_elapsed_seconds"] = perf_counter() - started
+        timings["mean_seconds_per_optimizer_step"] = timings["training_seconds"] / steps
         if tracker:
             tracker["log_metrics"](timings, step=epochs)
-    timings["total_elapsed_seconds"] = perf_counter() - started
-    steps = sum(row["train_steps"] for row in history)
-    timings["mean_seconds_per_optimizer_step"] = timings["training_seconds"] / steps
     return {
         "schema_version": "phase2_ner_a_silver_balanced_full_train.v1",
         "kind": "exploratory_fixed_budget_silver_train_not_benchmark",
