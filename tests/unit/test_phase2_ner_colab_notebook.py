@@ -44,17 +44,17 @@ def fake_zip(path, additions=None):
 class NotebookTests(unittest.TestCase):
     def test_clean_executable_cells_and_order(self):
         cells = code_cells()
-        self.assertEqual(len(cells), 9)
+        self.assertEqual(len(cells), 10)
         for i, cell in enumerate(cells):
             compile("".join(cell["source"]), f"cell-{i}", "exec")
             self.assertEqual(cell["outputs"], [])
             self.assertIsNone(cell["execution_count"])
         sources = ["".join(cell["source"]) for cell in cells]
         markers = [
-            'jax.devices("tpu")', 'drive.mount("/content/drive")',
+            'torch.cuda.is_available()', 'drive.mount("/content/drive")',
             "def extract_private_zip(", "symlink_to(", '"pip", "install", "-e"',
-            'torch.device("tpu:0")', "def validate_smoke(",
-            "START_HPO = False", "START_SUMMARY = False",
+            'torch.device({RUNTIME!r})', "def validate_smoke(",
+            "START_HPO = False", "threshold_calibration", "START_SUMMARY = False",
         ]
         for marker, source in zip(markers, sources):
             self.assertIn(marker, source)
@@ -116,12 +116,16 @@ class NotebookTests(unittest.TestCase):
         exec(summary, ns)
         self.assertFalse(ns["START_HPO"])
         self.assertFalse(ns["START_SUMMARY"])
-        self.assertEqual(ns["GROUP"], "phase2_ner_hpo_v1")
+        self.assertEqual(ns["GROUP"], "phase2_ner_hpo_span_v2")
         self.assertEqual(ns["MAX_EPOCHS"], 40)
-        self.assertEqual(ns["TRIALS"], 1)
+        self.assertEqual(ns["TRIALS"], 2)
+        self.assertEqual(ns["ARCHITECTURES"], ["span_globalpointer"])
         self.assertEqual(ns["FOLDS"], [0])
         ns.update(HARDWARE_OK=True, DATA_OK=True, LINK_OK=True,
                   DEPENDENCIES_OK=True, BACKEND_OK=True, SMOKE_REPORT=None)
+        with self.assertRaises(AssertionError):
+            exec(hpo.replace("START_HPO = False", "START_HPO = True", 1), ns)
+        ns.update(SMOKE_REPORT={"synthetic_runtime_smoke_passed": True}, SPAN_V2_SMOKE_OK=False)
         with self.assertRaises(AssertionError):
             exec(hpo.replace("START_HPO = False", "START_HPO = True", 1), ns)
 
