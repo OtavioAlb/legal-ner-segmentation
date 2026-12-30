@@ -54,7 +54,7 @@ class NotebookTests(unittest.TestCase):
             'torch.cuda.is_available()', 'drive.mount("/content/drive")',
             "def extract_private_zip(", "symlink_to(", '"pip", "install", "-e"',
             'torch.device({RUNTIME!r})', "def validate_smoke(",
-            "START_HPO = False", "threshold_calibration", "START_SUMMARY = False",
+            "START_HPO = False", "threshold_calibration", "Avaliação externa desativada",
         ]
         for marker, source in zip(markers, sources):
             self.assertIn(marker, source)
@@ -108,24 +108,23 @@ class NotebookTests(unittest.TestCase):
             self.assertFalse((root / "escaped.txt").exists())
             self.assertEqual(list((root / "processed").iterdir()), [])
 
-    def test_hpo_and_summary_disabled_and_guarded(self):
+    def test_hpo_disabled_and_guarded(self):
         hpo = source_containing("START_HPO = False")
-        summary = source_containing("START_SUMMARY = False")
         ns = {}
         exec(hpo, ns)
-        exec(summary, ns)
         self.assertFalse(ns["START_HPO"])
-        self.assertFalse(ns["START_SUMMARY"])
-        self.assertEqual(ns["GROUP"], "phase2_ner_hpo_span_v2")
+        self.assertEqual(ns["GROUP"], "phase2_ner_hpo_bertimbau_extended_v1")
         self.assertEqual(ns["MAX_EPOCHS"], 40)
-        self.assertEqual(ns["TRIALS"], 2)
+        self.assertEqual(ns["TRIALS"], 4)
+        self.assertEqual(ns["ENCODERS"], ["bertimbau"])
+        self.assertEqual(ns["MODE"], "tune")
         self.assertEqual(ns["ARCHITECTURES"], ["span_globalpointer"])
         self.assertEqual(ns["FOLDS"], [0])
         ns.update(HARDWARE_OK=True, DATA_OK=True, LINK_OK=True,
                   DEPENDENCIES_OK=True, BACKEND_OK=True, SMOKE_REPORT=None)
         with self.assertRaises(AssertionError):
             exec(hpo.replace("START_HPO = False", "START_HPO = True", 1), ns)
-        ns.update(SMOKE_REPORT={"synthetic_runtime_smoke_passed": True}, SPAN_V2_SMOKE_OK=False)
+        ns.update(SMOKE_REPORT={"synthetic_runtime_smoke_passed": True}, EXTENDED_SMOKE_OK=False)
         with self.assertRaises(AssertionError):
             exec(hpo.replace("START_HPO = False", "START_HPO = True", 1), ns)
 
