@@ -22,19 +22,23 @@ from .phase2_ner_a_full_train import local_mlflow, prepare_full_training, train_
 from .phase2_ner_a_train import _require, label_vocabulary
 from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .phase2_ner_accelerator import RUNTIMES, TPU_BACKENDS, select_runtime
-from .phase2_ner_b_globalpointer import build_model, evaluate, prepare_training, train
+from .phase2_ner_b_globalpointer import build_model
 from .phase2_ner_experiment_support import nested_fold_partition, silver_tracking_metrics
 from .phase2_ner_hpo_state import (
     TrainingBudget, atomic_file, digest_json, immutable_json, initial_state,
     read_json, record_epoch, single_writer, write_json,
 )
 from .phase2_ner_runtime_smoke import VOCAB, SmokeTokenizer, evaluate_token_model, fixtures
+from .phase2_ner_span_v2 import (
+    SPAN_POLICY, THRESHOLD_GRID, evaluate_thresholds, frozen_internal_threshold,
+    prepare_training_v2, select_internal_threshold, train_epoch_v2,
+)
 from .progress import ProgressReporter
 from .provisional_preflight import assess_provisional_corpus
 
 ARCHITECTURES = ("token_bilou", "span_globalpointer")
-SCHEMA = "phase2_ner_optuna_silver.v1"
-SPACE_VERSION = "silver_utility_v1"
+SCHEMA = "phase2_ner_optuna_silver.v2"
+SPACE_VERSION = "silver_utility_span_v2"
 
 
 @dataclass(frozen=True)
@@ -118,7 +122,10 @@ def distributions(optuna, architecture, *, synthetic):
         "weak_weight": cat([.1, .25, .5, 1.]),
     }
     if architecture == "span_globalpointer":
-        search["threshold"] = floating(.35, .9, step=.05)
+        # A deterministic grid is calibrated in the inner validation pass, not
+        # sampled as an independent training hyperparameter or on the outer fold.
+        search["weak_per_window"] = cat([4, 8] if synthetic else [64, 128, 256, 512])
+        search["weak_weight"] = cat([.25, .5, 1.] if synthetic else [.25, .5, 1., 2.])
     return search
 
 
@@ -143,12 +150,24 @@ class FitEngine:
     """Real balanced training loops with only the documents permitted for this fit."""
 
     def __init__(self, runtime, corpus, train_ids, eval_ids, encoder, architecture,
-                 revision, params, budget, *, synthetic, allow_download, progress):
+                 revision, params, budget, *, synthetic, allow_download, progress,
+                 refit=False, decision_threshold=None):
         self.runtime, self.corpus, self.train_ids, self.eval_ids = runtime, corpus, train_ids, eval_ids
         self.params, self.budget, self.architecture = params, budget, architecture
+        self.synthetic = synthetic
         self.progress = progress
         self.max_length, self.max_width = (32, 16) if synthetic else (512, 512)
         self.stride = params["stride"]
+        self.refit = refit
+        self.decision_threshold = decision_threshold
+        if architecture == "span_globalpointer":
+            _require(runtime.kind in {"cpu", "cuda"} and not runtime.fixed_shapes,
+                     "Span v2 currently supports CPU/CUDA; TPU needs separate validation")
+            _require((refit and decision_threshold in THRESHOLD_GRID)
+                     or (not refit and decision_threshold is None),
+                     "Span outer refit requires an inner-frozen threshold")
+        else:
+            _require(decision_threshold is None, "Unexpected span threshold for BILOU")
         torch = runtime.torch
         runtime.seed(budget.seed)
         if synthetic:
@@ -193,11 +212,11 @@ class FitEngine:
                     token_geometry_policy="atomic_v1", on_document=lambda: bar.update())
                 weak = self.preparation["weak_o_token_targets_per_epoch"]
             else:
-                self.rows, self.preparation = prepare_training(
+                self.rows, self.preparation = prepare_training_v2(
                     self.tokenizer, corpus.docs, corpus.annotations, train_ids, eval_ids,
                     corpus.labels, max_length=self.max_length, stride=self.stride,
                     max_width=self.max_width, weak_per_window=params["weak_per_window"],
-                    seed=budget.seed, geometry_policy="atomic_v1", on_document=lambda: bar.update())
+                    on_document=lambda: bar.update())
                 weak = self.preparation["weak_candidate_spans_per_epoch"]
         _require(weak > 0, "No eligible weak negatives for selected configuration")
         self.model = model.to(runtime.device)
@@ -220,11 +239,17 @@ class FitEngine:
                     device=rt.device, seed=self.budget.seed, start_epoch=epoch - 1,
                     runtime=rt, max_length=self.max_length,
                     on_step=lambda _: bar.update())[0]
-        return train(rt.torch, self.model, self.optimizer, self.rows, epochs=1,
-                     batch_size=p["batch_size"], pad=self.tokenizer.pad_token_id,
-                     weight=p["weak_weight"], seed=self.budget.seed, device=rt.device,
-                     progress=self.progress, tracker=None, runtime=rt,
-                     max_length=self.max_length, start_epoch=epoch - 1)[0]
+        before = (self.model.qk.weight.detach().cpu().clone() if self.synthetic else None)
+        row = train_epoch_v2(rt, self.model, self.optimizer, self.rows, epoch=epoch,
+                             batch_size=p["batch_size"], pad=self.tokenizer.pad_token_id,
+                             weak_per_window=p["weak_per_window"], weight=p["weak_weight"],
+                             seed=self.budget.seed, progress=self.progress)
+        if self.synthetic:
+            after = self.model.qk.weight.detach().cpu()
+            _require(bool(rt.torch.isfinite(after).all().item()) and not rt.torch.equal(before, after),
+                     "No finite synthetic span v2 head parameter update")
+            row["parameter_update_verified"] = True
+        return row
 
     def evaluate(self):
         rt, c = self.runtime, self.corpus
@@ -235,13 +260,17 @@ class FitEngine:
                     rt, self.model, self.tokenizer, c.docs, self.train_ids, self.eval_ids,
                     c.annotations, c.overlaps, c.vocabulary, max_length=self.max_length,
                     stride=self.stride, on_document=lambda: bar.update())
-        result = evaluate(rt.torch, self.model, self.tokenizer, c.docs, c.annotations,
-                          self.eval_ids, c.labels, max_length=self.max_length,
-                          stride=self.stride, max_width=self.max_width,
-                          threshold=self.params["threshold"], device=rt.device,
-                          progress=self.progress, geometry_policy="atomic_v1", runtime=rt)
-        rt.synchronize()
-        return result
+        thresholds = (self.decision_threshold,) if self.refit else THRESHOLD_GRID
+        reports = evaluate_thresholds(
+            rt, self.model, self.tokenizer, c.docs, c.annotations, self.eval_ids, c.labels,
+            max_length=self.max_length, stride=self.stride, max_width=self.max_width,
+            thresholds=thresholds, progress=self.progress)
+        if self.refit:
+            # Do not call the calibration routine on the outer fold.
+            return {**reports[self.decision_threshold],
+                    "threshold_selection_scope": "frozen_internal_validation"}
+        return select_internal_threshold(reports,
+                                         prediction_ratio_budget=self.budget.prediction_ratio_budget)
 
     def _cpu_tree(self, item):
         if self.runtime.torch.is_tensor(item):
@@ -289,6 +318,12 @@ def log_epoch(tracker, row):
     if "validation" in row:
         metrics.update(silver_tracking_metrics(row["validation"], prefix="validation"))
         metrics.update(row["objective"])
+        if "decision_threshold" in row["validation"]:
+            metrics["validation_decision_threshold"] = row["validation"]["decision_threshold"]
+            metrics["validation_threshold_evaluation_elapsed_seconds"] = row["validation"]["threshold_evaluation_elapsed_seconds"]
+            for key in ("cuda_peak_allocated_mib", "cuda_peak_reserved_mib"):
+                if key in row["validation"]:
+                    metrics[f"validation_{key}"] = row["validation"][key]
     tracker["log_metrics"](metrics, step=row["epoch"])
 
 
@@ -311,6 +346,10 @@ def fit(directory, *, group, identity, budget, create_engine, runtime, deadline,
                        "outer_fold": identity["outer_fold"], "trial": identity["trial"],
                        "model_revision": identity["revision"], **identity["parameters"],
                        **budget.record()}
+    if identity["architecture"] == "span_globalpointer":
+        tracking_params["span_training_policy"] = SPAN_POLICY
+        if refit:
+            tracking_params["frozen_decision_threshold"] = identity["decision_threshold"]
     started = perf_counter()
     experiment_name = "phase2_ner_hpo_refit" if refit else "phase2_ner_hpo_trials"
     with local_mlflow(True, group, tracking_params, experiment_name=experiment_name,
@@ -349,15 +388,26 @@ def fit(directory, *, group, identity, budget, create_engine, runtime, deadline,
                 tracker["set_tag"]("hpo_logical_status", "paused")
                 return None
             result["outer_evaluation"] = engine.evaluate()
-            tracker["log_metrics"](silver_tracking_metrics(result["outer_evaluation"], prefix="outer"),
-                                   step=state["epochs_completed"])
+            metrics = silver_tracking_metrics(result["outer_evaluation"], prefix="outer")
+            if identity["architecture"] == "span_globalpointer":
+                outer_eval = result["outer_evaluation"]
+                _require(outer_eval["decision_threshold"] == identity["decision_threshold"]
+                         and outer_eval["threshold_selection_scope"] == "frozen_internal_validation"
+                         and "threshold_calibration" not in outer_eval,
+                         "Outer evaluation recalibrated the threshold")
+                metrics["outer_decision_threshold"] = identity["decision_threshold"]
+            tracker["log_metrics"](metrics, step=state["epochs_completed"])
             if keep_model:
                 engine.save_model(directory / "model.pt", checkpoint_identity)
             result["model_weights_retained"] = keep_model
         else:
             _require(state["best_epoch"] is not None, "No completed internal validation")
-            tracker["log_metrics"]({"best_selection_utility": state["best_score"],
-                                    "best_epoch": state["best_epoch"]}, step=state["epochs_completed"])
+            best_metrics = {"best_selection_utility": state["best_score"],
+                            "best_epoch": state["best_epoch"]}
+            if identity["architecture"] == "span_globalpointer":
+                result["best_decision_threshold"] = frozen_internal_threshold(result)
+                best_metrics["best_decision_threshold"] = result["best_decision_threshold"]
+            tracker["log_metrics"](best_metrics, step=state["epochs_completed"])
         tracker["log_metrics"]({"last_attempt_elapsed_seconds": perf_counter() - started},
                                step=state["epochs_completed"])
         tracker["set_tag"]("hpo_logical_status", "complete")
@@ -371,6 +421,7 @@ def implementation_sha256():
     """Reject resumption under changed source, but allow Windows/Unix line endings."""
     directory = Path(__file__).resolve().parent
     names = ("phase2_ner_hpo.py", "phase2_ner_hpo_state.py", "phase2_ner_accelerator.py",
+             "phase2_ner_span_v2.py",
              "phase2_ner_a_full_train.py", "phase2_ner_a_train.py", "phase2_ner_a_evaluation.py",
              "phase2_ner_b_globalpointer.py", "phase2_ner_experiment_support.py",
              "phase2_ner_runtime_smoke.py", "span_atomic_geometry.py", "token_atomic_bilou.py",
@@ -379,6 +430,18 @@ def implementation_sha256():
     hashed = {name: hashlib.sha256((directory / name).read_text(encoding="utf-8").encode()).hexdigest()
               for name in names}
     return digest_json(hashed)
+
+
+def selection_from_internal_result(base, best, result, completed_count):
+    selection = {"study": base, "trial": best.number, "parameters": best.params,
+                 "best_epoch": result["best_epoch"], "validation_utility": best.value,
+                 "completed_trials": completed_count, "outer_selection_used": False}
+    if base["architecture"] == "span_globalpointer":
+        threshold = frozen_internal_threshold(result)
+        _require(result["best_decision_threshold"] == threshold,
+                 "Result and epoch threshold mismatch")
+        selection["decision_threshold"] = threshold
+    return selection
 
 
 def freeze_matrix(optuna, group, protocol, trials, keep_model):
@@ -407,9 +470,7 @@ def freeze_matrix(optuna, group, protocol, trials, keep_model):
                          and result["best_score"] == best.value
                          and result["identity"]["protocol"] == digest_json(protocol),
                          "Study/result mismatch during matrix freeze")
-                selections[name] = {"study": base, "trial": best.number, "parameters": best.params,
-                                    "best_epoch": result["best_epoch"], "validation_utility": best.value,
-                                    "completed_trials": len(complete), "outer_selection_used": False}
+                selections[name] = selection_from_internal_result(base, best, result, len(complete))
     immutable_json(group / "finalization_plan.json",
                    {"protocol": digest_json(protocol), "trials": trials, "keep_model": keep_model,
                     "selections": selections})
@@ -497,9 +558,7 @@ def run_combo(optuna, group, corpus, split, encoder, architecture, fold, revisio
         result = read_json(directory / f"trial_{best.number:05}" / "result.json")
         _require(result["identity"]["parameters"] == best.params
                  and result["best_score"] == best.value, "Study/result mismatch")
-        selection = {"study": base, "trial": best.number, "parameters": best.params,
-                     "best_epoch": result["best_epoch"], "validation_utility": best.value,
-                     "completed_trials": len(completed), "outer_selection_used": False}
+        selection = selection_from_internal_result(base, best, result, len(completed))
         write_json(selected_path, selection)
     if expired(deadline):
         return False
@@ -511,13 +570,18 @@ def run_combo(optuna, group, corpus, split, encoder, architecture, fold, revisio
     identity = {**base, "stage": "outer_refit", "trial": selection["trial"],
                 "parameters": selection["parameters"], "selection_sha256": digest_json(selection),
                 "refit_epochs": epochs, "keep_model": keep_model}
+    if architecture == "span_globalpointer":
+        _require(selection.get("decision_threshold") in THRESHOLD_GRID,
+                 "No valid frozen internal threshold for span refit")
+        identity["decision_threshold"] = selection["decision_threshold"]
     outer = corpus.subset(split["outer_train"] | split["outer_test"])
     result = fit(directory / "refit", group=group, identity=identity, budget=refit_budget,
                  runtime=runtime, refit=True, keep_model=keep_model, deadline=deadline,
                  create_engine=lambda: FitEngine(
                      runtime, outer, split["outer_train"], split["outer_test"],
                      encoder, architecture, revision, selection["parameters"], refit_budget,
-                     synthetic=synthetic, allow_download=allow_download, progress=progress))
+                     synthetic=synthetic, allow_download=allow_download, progress=progress,
+                     refit=True, decision_threshold=selection.get("decision_threshold")))
     if result is None:
         return False
     (directory / "refit" / "latest.pt").unlink(missing_ok=True)
@@ -551,6 +615,8 @@ def main():
     parser.add_argument("--keep-final-model", action="store_true")
     args = parser.parse_args()
     _require(bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.group)), "Invalid study group")
+    _require(args.group != "phase2_ner_hpo_v1",
+             "Preserve v1; choose a new versioned study group for span v2")
     _require(args.trials >= 1 and math.isfinite(args.budget_minutes) and args.budget_minutes >= 0,
              "Invalid study budget")
     _require(args.synthetic_smoke or args.acknowledge_silver,
@@ -593,15 +659,20 @@ def main():
                 "contract_sha256": contract_hash, "budget": budget.record(),
                 "implementation_sha256": implementation_sha256(),
                 "synthetic_only": args.synthetic_smoke, "geometry": "atomic_v1",
+                "span_training_policy": SPAN_POLICY,
+                "span_threshold_grid": list(THRESHOLD_GRID),
+                "span_threshold_selection_scope": "inner_validation_only",
                 "objective": "0.75_micro_plus_0.25_macro_times_soft_volume_factor"}
     completed = []
     with single_writer(group, recover_lock=args.recover_lock):
         immutable_json(group / "protocol.json", protocol)
         _require(args.mode != "tune" or not (group / "finalization_plan.json").exists(),
                  "Matrix selection frozen; further tuning of this group is forbidden")
+        runtime = select_runtime(args.runtime, tpu_backend=args.tpu_backend)
+        _require("span_globalpointer" not in args.architectures or runtime.kind in {"cpu", "cuda"},
+                 "Span v2 currently supports CPU/CUDA; TPU not validated")
         frozen_matrix = (freeze_matrix(optuna, group, protocol, args.trials, args.keep_final_model)
                          if args.mode == "finalize" and not args.synthetic_smoke else {})
-        runtime = select_runtime(args.runtime, tpu_backend=args.tpu_backend)
         for encoder in encoders:
             if expired(deadline):
                 break
