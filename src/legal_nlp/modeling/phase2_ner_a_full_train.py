@@ -170,7 +170,7 @@ def train_epochs(
     weak_o_weight: float, device: str, seed: int,
     on_epoch: Callable[[dict], None] | None = None,
     on_step: Callable[[dict], None] | None = None,
-    runtime=None, max_length: int = 512, start_epoch: int = 0,
+    runtime=None, max_length: int = 512, start_epoch: int = 0, updates=None,
 ) -> list[dict]:
     """Run complete epochs; optional runtime and epoch offset for external orchestration."""
     _require(type(start_epoch) is int and start_epoch >= 0, "Invalid epoch offset")
@@ -188,6 +188,8 @@ def train_epochs(
         model.train()
         totals = Counter()
         seen = set()
+        if updates is not None:
+            updates.begin_epoch(epoch + 1)
         for batch in epoch_batches(rows, batch_size, seed=seed, epoch=epoch):
             for window, _ in batch:
                 key = (window.document_id, window.index)
@@ -202,7 +204,8 @@ def train_epochs(
             attention = torch.tensor(collated["attention_mask"], device=device)
             targets = torch.tensor(collated["targets"], device=device)
             weights = torch.tensor(collated["weights"], device=device)
-            optimizer.zero_grad(set_to_none=True)
+            if updates is None:
+                optimizer.zero_grad(set_to_none=True)
             logits = model(input_ids=input_ids, attention_mask=attention).logits
             per_token = torch.nn.functional.cross_entropy(
                 logits.reshape(-1, vocab_size), targets.reshape(-1),
@@ -227,13 +230,16 @@ def train_epochs(
                     "positives_predicted_o": int(((argmax == 0) & pos).sum().item()),
                     "weak_o_predicted_o": int(((argmax == 0) & weak).sum().item()),
                 })
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0,
-                                          error_if_nonfinite=True)
-            if runtime is None:
-                optimizer.step()
+            if updates is None:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0,
+                                              error_if_nonfinite=True)
+                if runtime is None:
+                    optimizer.step()
+                else:
+                    runtime.optimizer_step(optimizer)
             else:
-                runtime.optimizer_step(optimizer)
+                updates.backward(loss)
             if on_step is not None:
                 on_step({
                     "epoch": epoch + 1, "step_in_epoch": totals["steps"],
@@ -267,6 +273,8 @@ def train_epochs(
             "online_weak_o_argmax_o_rate": _ratio(totals["weak_o_predicted_o"],
                                                   totals["weak_o_targets"]),
         }
+        if updates is not None:
+            row.update(updates.finish_epoch(elapsed))
         history.append(row)
         if on_epoch is not None:
             on_epoch(row)
