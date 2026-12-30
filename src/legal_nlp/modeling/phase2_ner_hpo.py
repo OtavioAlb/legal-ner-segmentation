@@ -24,6 +24,7 @@ from .phase2_ner_ab_protocol import ENCODERS, build_phase2_ab_protocol
 from .phase2_ner_accelerator import RUNTIMES, TPU_BACKENDS, select_runtime
 from .phase2_ner_b_globalpointer import build_model
 from .phase2_ner_experiment_support import nested_fold_partition, silver_tracking_metrics
+from .phase2_ner_optimizer import AccumulatedUpdates, OPTIMIZER_POLICY, UpdatePlan
 from .phase2_ner_hpo_state import (
     TrainingBudget, atomic_file, digest_json, immutable_json, initial_state,
     read_json, record_epoch, single_writer, write_json,
@@ -37,8 +38,9 @@ from .progress import ProgressReporter
 from .provisional_preflight import assess_provisional_corpus
 
 ARCHITECTURES = ("token_bilou", "span_globalpointer")
-SCHEMA = "phase2_ner_optuna_silver.v2"
-SPACE_VERSION = "silver_utility_span_v2"
+SCHEMA = "phase2_ner_optuna_silver.bertimbau_extended_v1"
+SPACE_VERSION = "silver_utility_span_v2_adamw_extended_v1"
+REAL_GROUP = "phase2_ner_hpo_bertimbau_extended_v1"
 
 
 @dataclass(frozen=True)
@@ -116,10 +118,14 @@ def distributions(optuna, architecture, *, synthetic):
     search = {
         "learning_rate": floating(1e-4 if synthetic else 5e-6,
                                   1e-3 if synthetic else 5e-5, log=True),
-        "batch_size": cat([1, 2] if synthetic else [1, 2, 4]),
+        "batch_size": cat([1] if synthetic else [1, 2, 4]),
         "stride": cat([4, 8] if synthetic else [64, 128, 256]),
         "weak_per_window": cat([2, 4] if synthetic else [8, 16, 32, 64]),
         "weak_weight": cat([.1, .25, .5, 1.]),
+        "weight_decay": cat([.05] if synthetic else [0., .001, .01, .05, .1]),
+        "warmup_ratio": cat([.25] if synthetic else [0., .03, .06, .1]),
+        "lr_scheduler_type": cat(["linear"] if synthetic else ["constant", "linear", "cosine"]),
+        "gradient_accumulation_steps": cat([2] if synthetic else [1, 2, 4]),
     }
     if architecture == "span_globalpointer":
         # A deterministic grid is calibrated in the inner validation pass, not
@@ -127,6 +133,26 @@ def distributions(optuna, architecture, *, synthetic):
         search["weak_per_window"] = cat([4, 8] if synthetic else [64, 128, 256, 512])
         search["weak_weight"] = cat([.25, .5, 1.] if synthetic else [.25, .5, 1., 2.])
     return search
+
+
+
+def baseline_parameters(architecture):
+    """Fresh matched control: prior best BERTimbau v2 span / v1 token parameters."""
+    _require(architecture in ARCHITECTURES, "Unknown architecture")
+    return {"batch_size": 1, "learning_rate": 4.875077428868264e-05, "stride": 128,
+            "weak_per_window": 512 if architecture == "span_globalpointer" else 64,
+            "weak_weight": .5 if architecture == "span_globalpointer" else .25,
+            "weight_decay": .01, "warmup_ratio": 0., "lr_scheduler_type": "constant",
+            "gradient_accumulation_steps": 1}
+
+
+def check_extended_scope(group, encoders, folds, mode, *, synthetic):
+    if synthetic:
+        _require(group.startswith("bertimbau_extended_smoke_"), "Use a separate synthetic group")
+    else:
+        _require(group == REAL_GROUP and mode == "tune",
+                 "BERTimbau optimizer pilot is internal tuning only in its own group")
+    _require(encoders == ["bertimbau"] and folds == [0], "Pilot restricted to BERTimbau fold 0")
 
 
 def encoder_revision(group, encoder, *, allow_download, synthetic):
@@ -221,7 +247,15 @@ class FitEngine:
         _require(weak > 0, "No eligible weak negatives for selected configuration")
         self.model = model.to(runtime.device)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=params["learning_rate"],
-                                          foreach=False)
+                                          weight_decay=params["weight_decay"], foreach=False)
+        self.update_plan = UpdatePlan(
+            learning_rate=params["learning_rate"], weight_decay=params["weight_decay"],
+            warmup_ratio=params["warmup_ratio"], lr_scheduler_type=params["lr_scheduler_type"],
+            gradient_accumulation_steps=params["gradient_accumulation_steps"],
+            batch_size=params["batch_size"], microbatches_per_epoch=math.ceil(len(self.rows) / params["batch_size"]),
+            epochs=budget.max_epochs)
+        self.updates = AccumulatedUpdates(runtime, self.model, self.optimizer, self.update_plan)
+        self.preparation["optimizer_plan"] = self.update_plan.record()
 
     def train_epoch(self, epoch):
         rt, p = self.runtime, self.params
@@ -229,25 +263,34 @@ class FitEngine:
         # Hardware changes can still alter floating-point results.
         rt.seed(self.budget.seed + epoch)
         if self.architecture == "token_bilou":
-            import math
+            if rt.kind == "cuda":
+                rt.synchronize()
+                rt.torch.cuda.reset_peak_memory_stats(rt.device)
+            before = self.model.classifier.weight.detach().cpu().clone() if self.synthetic else None
             with self.progress.bar(total=math.ceil(len(self.rows) / p["batch_size"]),
-                                   desc=f"Token epoch {epoch}", unit="step") as bar:
-                return train_epochs(
+                                   desc=f"Token epoch {epoch}", unit="microbatch") as bar:
+                row = train_epochs(
                     self.model, self.optimizer, rt.torch, self.rows, epochs=1,
                     batch_size=p["batch_size"], pad_token_id=self.tokenizer.pad_token_id,
                     vocab_size=len(self.corpus.vocabulary), weak_o_weight=p["weak_weight"],
                     device=rt.device, seed=self.budget.seed, start_epoch=epoch - 1,
-                    runtime=rt, max_length=self.max_length,
+                    runtime=rt, max_length=self.max_length, updates=self.updates,
                     on_step=lambda _: bar.update())[0]
-        before = (self.model.qk.weight.detach().cpu().clone() if self.synthetic else None)
-        row = train_epoch_v2(rt, self.model, self.optimizer, self.rows, epoch=epoch,
-                             batch_size=p["batch_size"], pad=self.tokenizer.pad_token_id,
-                             weak_per_window=p["weak_per_window"], weight=p["weak_weight"],
-                             seed=self.budget.seed, progress=self.progress)
+            if rt.kind == "cuda":
+                row.update(cuda_peak_allocated_mib=rt.torch.cuda.max_memory_allocated(rt.device) / 2**20,
+                           cuda_peak_reserved_mib=rt.torch.cuda.max_memory_reserved(rt.device) / 2**20)
+            head = self.model.classifier.weight if self.synthetic else None
+        else:
+            before = self.model.qk.weight.detach().cpu().clone() if self.synthetic else None
+            row = train_epoch_v2(rt, self.model, self.optimizer, self.rows, epoch=epoch,
+                                 batch_size=p["batch_size"], pad=self.tokenizer.pad_token_id,
+                                 weak_per_window=p["weak_per_window"], weight=p["weak_weight"],
+                                 seed=self.budget.seed, progress=self.progress, updates=self.updates)
+            head = self.model.qk.weight if self.synthetic else None
         if self.synthetic:
-            after = self.model.qk.weight.detach().cpu()
+            after = head.detach().cpu()
             _require(bool(rt.torch.isfinite(after).all().item()) and not rt.torch.equal(before, after),
-                     "No finite synthetic span v2 head parameter update")
+                     "No finite synthetic head parameter update")
             row["parameter_update_verified"] = True
         return row
 
@@ -287,7 +330,8 @@ class FitEngine:
         self.runtime.synchronize()
         payload = {"identity": identity, "state": state,
                    "model": self._cpu_tree(self.model.state_dict()),
-                   "optimizer": self._cpu_tree(self.optimizer.state_dict())}
+                   "optimizer": self._cpu_tree(self.optimizer.state_dict()),
+                   "update_schedule": self.updates.state_dict()}
         with atomic_file(path) as stream:
             self.runtime.torch.save(payload, stream)
 
@@ -296,6 +340,7 @@ class FitEngine:
         _require(payload["identity"] == identity, "Checkpoint configuration mismatch")
         self.model.load_state_dict(payload["model"], strict=True)
         self.optimizer.load_state_dict(payload["optimizer"])
+        self.updates.load_state_dict(payload["update_schedule"], epochs_completed=payload["state"]["epochs_completed"])
         self.runtime.synchronize()
         return payload["state"]
 
@@ -344,7 +389,7 @@ def fit(directory, *, group, identity, budget, create_engine, runtime, deadline,
     tracking_params = {"identity_sha256": digest_json(identity), "stage": identity["stage"],
                        "architecture": identity["architecture"], "encoder": identity["encoder"],
                        "outer_fold": identity["outer_fold"], "trial": identity["trial"],
-                       "model_revision": identity["revision"], **identity["parameters"],
+                       "model_revision": identity["revision"], "optimizer_policy": OPTIMIZER_POLICY, **identity["parameters"],
                        **budget.record()}
     if identity["architecture"] == "span_globalpointer":
         tracking_params["span_training_policy"] = SPAN_POLICY
@@ -421,7 +466,7 @@ def implementation_sha256():
     """Reject resumption under changed source, but allow Windows/Unix line endings."""
     directory = Path(__file__).resolve().parent
     names = ("phase2_ner_hpo.py", "phase2_ner_hpo_state.py", "phase2_ner_accelerator.py",
-             "phase2_ner_span_v2.py",
+             "phase2_ner_span_v2.py", "phase2_ner_optimizer.py",
              "phase2_ner_a_full_train.py", "phase2_ner_a_train.py", "phase2_ner_a_evaluation.py",
              "phase2_ner_b_globalpointer.py", "phase2_ner_experiment_support.py",
              "phase2_ner_runtime_smoke.py", "span_atomic_geometry.py", "token_atomic_bilou.py",
@@ -494,6 +539,9 @@ def run_combo(optuna, group, corpus, split, encoder, architecture, fold, revisio
     space = distributions(optuna, architecture, synthetic=synthetic)
     TS = optuna.trial.TrialState
     selected_path = directory / "selection.json"
+    if not synthetic and mode == "tune" and not study.get_trials(deepcopy=False):
+        # Match the earlier best trial exactly, then let Optuna explore the new space.
+        study.enqueue_trial(baseline_parameters(architecture))
     inner = corpus.subset(split["inner_train"] | split["inner_validation"])
 
     def train_trial(number, params):
@@ -615,8 +663,8 @@ def main():
     parser.add_argument("--keep-final-model", action="store_true")
     args = parser.parse_args()
     _require(bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.group)), "Invalid study group")
-    _require(args.group != "phase2_ner_hpo_v1",
-             "Preserve v1; choose a new versioned study group for span v2")
+    _require(args.group not in {"phase2_ner_hpo_v1", "phase2_ner_hpo_span_v2"},
+             "Preserve v1 and v2; use the extended BERTimbau group")
     _require(args.trials >= 1 and math.isfinite(args.budget_minutes) and args.budget_minutes >= 0,
              "Invalid study budget")
     _require(args.synthetic_smoke or args.acknowledge_silver,
@@ -628,8 +676,9 @@ def main():
 
     budget = TrainingBudget(max_epochs=args.max_epochs, min_epochs=args.min_epochs,
                             eval_every=args.eval_every, patience=args.patience)
-    encoders = args.encoders or (["bertimbau"] if args.synthetic_smoke else list(ENCODERS))
-    folds = args.folds or ([0] if args.synthetic_smoke else list(range(5)))
+    encoders = args.encoders or ["bertimbau"]
+    folds = args.folds or [0]
+    check_extended_scope(args.group, encoders, folds, args.mode, synthetic=args.synthetic_smoke)
     _require(len(set(encoders)) == len(encoders) and len(set(folds)) == len(folds)
              and len(set(args.architectures)) == len(args.architectures)
              and all(f in range(5) for f in folds), "Invalid or repeated combination")
@@ -659,6 +708,8 @@ def main():
                 "contract_sha256": contract_hash, "budget": budget.record(),
                 "implementation_sha256": implementation_sha256(),
                 "synthetic_only": args.synthetic_smoke, "geometry": "atomic_v1",
+                "optimizer_policy": OPTIMIZER_POLICY, "optimizer_decay_scope": "all_parameters",
+                "real_scope": "bertimbau_fold0_internal_tuning_only",
                 "span_training_policy": SPAN_POLICY,
                 "span_threshold_grid": list(THRESHOLD_GRID),
                 "span_threshold_selection_scope": "inner_validation_only",
@@ -669,8 +720,8 @@ def main():
         _require(args.mode != "tune" or not (group / "finalization_plan.json").exists(),
                  "Matrix selection frozen; further tuning of this group is forbidden")
         runtime = select_runtime(args.runtime, tpu_backend=args.tpu_backend)
-        _require("span_globalpointer" not in args.architectures or runtime.kind in {"cpu", "cuda"},
-                 "Span v2 currently supports CPU/CUDA; TPU not validated")
+        _require(runtime.kind in {"cpu", "cuda"} and not runtime.fixed_shapes,
+                 "Extended optimizer supports CPU/CUDA only")
         frozen_matrix = (freeze_matrix(optuna, group, protocol, args.trials, args.keep_final_model)
                          if args.mode == "finalize" and not args.synthetic_smoke else {})
         for encoder in encoders:
