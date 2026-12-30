@@ -103,11 +103,18 @@ class PolicyTests(unittest.TestCase):
                                 "architecture": architecture, "outer_fold": fold,
                                 "synthetic_only": False}
                         write_json(directory / "study_configuration.json", base)
-                        write_json(directory / "trial_00000" / "result.json",
-                                   {"identity": {**base, "parameters": chosen.params},
-                                    "best_score": .4, "best_epoch": 2})
+                        result = {"identity": {**base, "parameters": chosen.params},
+                                  "best_score": .4, "best_epoch": 2}
+                        if architecture == "span_globalpointer":
+                            result["best_decision_threshold"] = .99
+                            result["history"] = [{"epoch": 2, "objective": {"selection_utility": .4},
+                                                  "validation": {"decision_threshold": .99,
+                                                    "threshold_selection_scope": "internal_validation"}}]
+                        write_json(directory / "trial_00000" / "result.json", result)
             plan = freeze_matrix(optuna, group, protocol, 1, False)
             self.assertEqual(len(plan), 50)
+            self.assertEqual(plan["span_globalpointer__bertimbau__fold0"]["decision_threshold"], .99)
+            self.assertNotIn("decision_threshold", plan["token_bilou__bertimbau__fold0"])
             self.assertTrue((group / "finalization_plan.json").exists())
             self.assertEqual(freeze_matrix(optuna, group, protocol, 1, False), plan)
             with self.assertRaises(ValueError):
