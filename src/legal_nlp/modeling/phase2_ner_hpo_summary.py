@@ -84,6 +84,13 @@ def summarize(group):
                         or identity["protocol"] != digest_json(protocol)
                         or not result["finished"] or result["training_ready"] is not False):
                     raise ValueError("Invalid completed outer result")
+                if architecture == "span_globalpointer":
+                    evaluation = result["outer_evaluation"]
+                    if (identity["decision_threshold"] != selection["decision_threshold"]
+                            or evaluation["decision_threshold"] != selection["decision_threshold"]
+                            or evaluation["threshold_selection_scope"] != "frozen_internal_validation"
+                            or "threshold_calibration" in evaluation):
+                        raise ValueError("Span outer threshold was not frozen on internal validation")
                 folds.append(result["outer_evaluation"])
             row = {"encoder": encoder, "architecture": architecture, "folds_completed": len(folds)}
             if len(folds) == 5:
@@ -98,7 +105,9 @@ def summarize(group):
                     tracker["log_metrics"](metrics, step=0)
                     row["mlflow_local_run_id"] = tracker["run_id"]
             results.append(row)
-    return {"schema_version": "phase2_ner_hpo_outer_cv_summary.v1", "group": group.name,
+    return {"schema_version": "phase2_ner_hpo_outer_cv_summary.v2", "group": group.name,
+            "protocol_sha256": digest_json(protocol),
+            "span_training_policy": protocol["span_training_policy"],
             "training_ready": False, "scientific_benchmark": False, "precision": None, "f1": None,
             "complete_encoder_architecture_pairs": sum("aggregate" in r for r in results),
             "results": results}
