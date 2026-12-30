@@ -242,7 +242,7 @@ def span_loss_v2(torch, model, features, positive, weak_batches, *, weight, devi
 
 
 def train_epoch_v2(runtime, model, optimizer, rows, *, epoch, batch_size, pad,
-                   weak_per_window, weight, seed, progress):
+                   weak_per_window, weight, seed, progress, updates=None):
     """Epoch-derived RNG means resume at an epoch boundary regenerates the sample."""
     _require(runtime.kind in {"cpu", "cuda"} and not runtime.fixed_shapes,
              "Span v2 currently supports dynamic-shape CPU/CUDA, not TPU")
@@ -257,6 +257,8 @@ def train_epoch_v2(runtime, model, optimizer, rows, *, epoch, batch_size, pad,
     total = Counter()
     expected_pos = sum(len(p) for _, p, _ in rows)
     expected_weak = sum(min(weak_per_window, pool.size) for _, _, pool in rows)
+    if updates is not None:
+        updates.begin_epoch(epoch)
     with progress.bar(total=math.ceil(len(rows) / batch_size),
                       desc=f"Span v2 epoch {epoch}", unit="step") as bar:
         for batch in epoch_batches(rows, batch_size, seed=seed, epoch=epoch - 1):
@@ -270,14 +272,18 @@ def train_epoch_v2(runtime, model, optimizer, rows, *, epoch, batch_size, pad,
                 randoms, shortlist, k = draw_weak_candidates(pool, weak_per_window, rng)
                 weak_batches.append(([(b, i, j) for i, j in randoms],
                                      [(b, i, j) for i, j in shortlist], k))
-            optimizer.zero_grad(set_to_none=True)
+            if updates is None:
+                optimizer.zero_grad(set_to_none=True)
             features = model(torch.tensor(ids, device=device), torch.tensor(masks, device=device))
             loss, pos_loss, weak_loss, (random_count, hard_count, scored) = span_loss_v2(
                 torch, model, features, positive, weak_batches, weight=weight, device=device)
             _require(bool(torch.isfinite(loss).item()), "Nonfinite span v2 loss")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-            runtime.optimizer_step(optimizer)
+            if updates is None:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+                runtime.optimizer_step(optimizer)
+            else:
+                updates.backward(loss)
             selected = random_count + hard_count
             total.update({"train_steps": 1, "windows_trained": len(batch),
                           "positive_span_type_targets": len(positive),
@@ -300,6 +306,8 @@ def train_epoch_v2(runtime, model, optimizer, rows, *, epoch, batch_size, pad,
            "mean_positive_target_loss": total["positive_loss"] / expected_pos,
            "mean_weak_target_loss": total["weak_loss"] / expected_weak if expected_weak else None,
            "epoch_elapsed_seconds": elapsed, "seconds_per_optimizer_step": elapsed / total["train_steps"]}
+    if updates is not None:
+        row.update(updates.finish_epoch(elapsed))
     if runtime.kind == "cuda":
         row.update(cuda_peak_allocated_mib=torch.cuda.max_memory_allocated(device) / 2**20,
                    cuda_peak_reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20)
